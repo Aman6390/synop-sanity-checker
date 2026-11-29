@@ -616,7 +616,7 @@ class WidgetBackend:
 backend_instance = WidgetBackend()
 
 
-# Win32 Window Positioning Constants
+# Win32 Window Positioning & Chrome Constants
 SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
 SWP_NOZORDER = 0x0004
@@ -626,6 +626,15 @@ HWND_TOPMOST = -1
 HWND_NOTOPMOST = -2
 SW_MINIMIZE = 6
 WM_CLOSE = 0x0010
+WM_NCLBUTTONDOWN = 0x00A1
+HTCAPTION = 2
+GWL_EXSTYLE = -20
+WS_EX_LAYERED = 0x00080000
+LWA_ALPHA = 0x00000002
+DWMWA_WINDOW_CORNER_PREFERENCE = 33
+DWMWA_BORDER_COLOR = 34
+DWMWCP_ROUND = 2
+DARK_BORDER_BGR = 0x002A170F  # #0F172A in COLORREF BGR
 
 # Define 64-bit safe SetWindowPos signature so HWND_TOPMOST (-1) / HWND_NOTOPMOST (-2) work properly
 _SetWindowPos = windll.user32.SetWindowPos
@@ -639,6 +648,14 @@ _SetWindowPos.argtypes = [
     ctypes.c_uint,
 ]
 _SetWindowPos.restype = wintypes.BOOL
+
+_SendMessageW = windll.user32.SendMessageW
+_SendMessageW.argtypes = [wintypes.HWND, ctypes.c_uint, wintypes.WPARAM, wintypes.LPARAM]
+_SendMessageW.restype = ctypes.c_ssize_t
+
+_PostMessageW = windll.user32.PostMessageW
+_PostMessageW.argtypes = [wintypes.HWND, ctypes.c_uint, wintypes.WPARAM, wintypes.LPARAM]
+_PostMessageW.restype = wintypes.BOOL
 
 _widget_window: Optional[webview.Window] = None
 
@@ -708,6 +725,46 @@ def get_widget_hwnd() -> int:
     return 0
 
 
+def apply_window_chrome() -> None:
+    """Removes white DWM/WinForms frame border and applies rounded dark chrome + layered opacity."""
+    if os.name != "nt":
+        return
+    if _widget_window:
+        try:
+            import webview.platforms.winforms as wf
+            from System import Action
+            from System.Drawing import Color
+            inst = wf.BrowserView.instances.get(_widget_window.uid)
+            if inst:
+                def _style_form():
+                    try:
+                        inst.BackColor = Color.FromArgb(15, 23, 42)
+                    except Exception:
+                        pass
+                inst.BeginInvoke(Action(_style_form))
+        except Exception:
+            pass
+    hwnd = get_widget_hwnd()
+    if hwnd:
+        try:
+            corner_pref = ctypes.c_int(DWMWCP_ROUND)
+            windll.dwmapi.DwmSetWindowAttribute(
+                wintypes.HWND(hwnd),
+                ctypes.c_uint(DWMWA_WINDOW_CORNER_PREFERENCE),
+                ctypes.byref(corner_pref),
+                ctypes.sizeof(corner_pref),
+            )
+            border_col = ctypes.c_uint(DARK_BORDER_BGR)
+            windll.dwmapi.DwmSetWindowAttribute(
+                wintypes.HWND(hwnd),
+                ctypes.c_uint(DWMWA_BORDER_COLOR),
+                ctypes.byref(border_col),
+                ctypes.sizeof(border_col),
+            )
+        except Exception as e:
+            logger.debug(f"DwmSetWindowAttribute skipped: {e}")
+
+
 class WidgetAPI:
     """JS API exposed to the frontend inside pywebview."""
 
@@ -715,7 +772,7 @@ class WidgetAPI:
         self.is_pinned: bool = True
         self.is_compact: bool = False
         self.full_height: int = 470
-        self.compact_height: int = 70
+        self.compact_height: int = 104
         self.width: int = 350
 
     def get_data(self) -> str:
@@ -796,6 +853,49 @@ class WidgetAPI:
         """Enables or disables launching the widget at Windows boot."""
         ok = set_startup_enabled(bool(enabled))
         return json.dumps({"success": ok, "enabled": is_startup_enabled()})
+
+    def start_drag(self) -> None:
+        """Initiates smooth native Win32 dragging from any grab area."""
+        if _widget_window:
+            try:
+                import webview.platforms.winforms as wf
+                from System import Action
+                inst = wf.BrowserView.instances.get(_widget_window.uid)
+                if inst:
+                    def _do_drag():
+                        try:
+                            hwnd = int(inst.Handle.ToInt64())
+                            windll.user32.ReleaseCapture()
+                            _SendMessageW(wintypes.HWND(hwnd), WM_NCLBUTTONDOWN, HTCAPTION, 0)
+                        except Exception as ex:
+                            logger.warning(f"Native drag failed: {ex}")
+                    inst.BeginInvoke(Action(_do_drag))
+                    return
+            except Exception as e:
+                logger.warning(f"WinForms drag dispatch error: {e}")
+        hwnd = get_widget_hwnd()
+        if hwnd:
+            try:
+                windll.user32.ReleaseCapture()
+                _PostMessageW(wintypes.HWND(hwnd), WM_NCLBUTTONDOWN, HTCAPTION, 0)
+            except Exception:
+                pass
+
+    def set_opacity(self, percent: int) -> None:
+        """Applies OS-level window translucency cleanly without white border artifacts."""
+        if os.name != "nt":
+            return
+        try:
+            pct = max(30, min(100, int(percent)))
+            alpha = int(round((pct / 100.0) * 255))
+            hwnd = get_widget_hwnd()
+            if hwnd:
+                style = windll.user32.GetWindowLongPtrW(wintypes.HWND(hwnd), GWL_EXSTYLE)
+                if not (style & WS_EX_LAYERED):
+                    windll.user32.SetWindowLongPtrW(wintypes.HWND(hwnd), GWL_EXSTYLE, style | WS_EX_LAYERED)
+                windll.user32.SetLayeredWindowAttributes(wintypes.HWND(hwnd), 0, alpha, LWA_ALPHA)
+        except Exception as e:
+            logger.debug(f"set_opacity skipped: {e}")
 
     def toggle_pin(self) -> bool:
         """Toggles always-on-top behavior asynchronously without blocking the UI thread."""
@@ -926,24 +1026,21 @@ WIDGET_HTML = """<!DOCTYPE html>
   }
 
   body {
-    background: transparent;
+    background: #0F172A;
     color: var(--text-primary);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
     overflow: hidden;
     height: 100vh;
-    padding: 6px;
+    padding: 0;
   }
 
   .widget-card {
-    background: var(--bg-glass);
-    border: 1px solid var(--border-glass);
-    backdrop-filter: blur(28px) saturate(190%);
-    -webkit-backdrop-filter: blur(28px) saturate(190%);
-    border-radius: 18px;
+    background: #0F172A;
+    border: 1px solid rgba(56, 189, 248, 0.18);
+    border-radius: 10px;
     height: 100%;
     display: flex;
     flex-direction: column;
-    box-shadow: 0 20px 45px -10px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.08);
     transition: background 0.15s ease, border-radius 0.25s var(--spring-easing);
     position: relative;
     overflow: hidden;
@@ -1778,17 +1875,56 @@ WIDGET_HTML = """<!DOCTYPE html>
     cursor: pointer;
   }
 
+  /* Compact Mini-Widget Status Bar (shown when minimized via compact button) */
+  .mini-status-bar {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 10px;
+    margin: 4px 8px 6px 8px;
+    border-radius: 8px;
+    cursor: pointer;
+    font-size: 0.72rem;
+    font-weight: 700;
+    transition: all 0.15s ease;
+  }
+
+  .mini-status-bar.mini-ok {
+    background: linear-gradient(135deg, rgba(16, 185, 129, 0.28), rgba(5, 150, 105, 0.16));
+    border: 1px solid rgba(16, 185, 129, 0.55);
+    color: #A7F3D0;
+  }
+  .mini-status-bar.mini-early {
+    background: linear-gradient(135deg, rgba(234, 179, 8, 0.28), rgba(161, 98, 7, 0.16));
+    border: 1px solid rgba(234, 179, 8, 0.65);
+    color: #FEF08A;
+  }
+  .mini-status-bar.mini-late {
+    background: linear-gradient(135deg, rgba(249, 115, 22, 0.30), rgba(194, 65, 12, 0.16));
+    border: 1px solid rgba(249, 115, 22, 0.70);
+    color: #FED7AA;
+  }
+  .mini-status-bar.mini-missing {
+    background: linear-gradient(135deg, rgba(239, 68, 68, 0.32), rgba(185, 28, 28, 0.18));
+    border: 1px solid rgba(239, 68, 68, 0.75);
+    color: #FECACA;
+  }
+
   /* Compact Mode Adjustments */
-  body.compact-mode .matrix-header,
-  body.compact-mode .matrix-body,
-  body.compact-mode .widget-footer,
+  body.compact-mode #viewMatrix,
+  body.compact-mode #viewDrilldown,
+  body.compact-mode #viewSettings,
   body.compact-mode .alert-banner {
     display: none !important;
   }
 
+  body.compact-mode .mini-status-bar {
+    display: flex !important;
+  }
+
   body.compact-mode .widget-card {
     height: 100%;
-    border-radius: 14px;
+    border-radius: 10px;
   }
 </style>
 </head>
@@ -1796,7 +1932,7 @@ WIDGET_HTML = """<!DOCTYPE html>
 
 <div class="widget-card" id="widgetCard">
   <!-- Draggable Header -->
-  <div class="widget-header pywebview-drag-region">
+  <div class="widget-header pywebview-drag-region" onmousedown="startWindowDrag(event)">
     <div class="title-area">
       <span class="title-icon">🌤️</span>
       <span class="title-text">IMD SYNOP</span>
@@ -1806,13 +1942,13 @@ WIDGET_HTML = """<!DOCTYPE html>
       <button class="btn-control alert-on" id="btnSound" title="Toggle Late Synop Audio Alert" onclick="toggleSound()">🔔</button>
       <button class="btn-control" id="btnSettings" title="Widget Settings (Opacity, Scan, Ordering)" onclick="openSettings()">⚙️</button>
       <button class="btn-control active" id="btnPin" title="Toggle Always on Top" onclick="togglePin()">📌</button>
-      <button class="btn-control" id="btnCompact" title="Toggle Compact Glance" onclick="toggleCompact()">🗕</button>
+      <button class="btn-control" id="btnCompact" title="Minimize to Status Mini-Widget" onclick="toggleCompact()">🗕</button>
       <button class="btn-control close" title="Close Widget" onclick="closeWidget()">✕</button>
     </div>
   </div>
 
-  <!-- Clock & Scan Status Bar -->
-  <div class="clock-section">
+  <!-- Clock & Scan Status Bar (also draggable) -->
+  <div class="clock-section" style="cursor: grab;" onmousedown="startWindowDrag(event)">
     <span class="clock-utc" id="clockUtc">--:--:-- UTC</span>
     <div class="clock-right">
       <span class="clock-ist" id="clockIst">--:--:-- IST</span>
@@ -1821,6 +1957,12 @@ WIDGET_HTML = """<!DOCTYPE html>
         <span id="scanCountdown">Scan: 1m</span>
       </span>
     </div>
+  </div>
+
+  <!-- Mini-Widget Status Bar (visible when minimized to compact mode) -->
+  <div class="mini-status-bar mini-ok" id="miniStatusBar" onclick="toggleCompact()" title="Click to expand full grid">
+    <span id="miniStatusText">✓ All Good · Syncing...</span>
+    <span style="font-size: 0.62rem; opacity: 0.85;">Expand 🗖</span>
   </div>
 
   <!-- Alert Banner (shown when a station sends late synop) -->
@@ -2137,13 +2279,25 @@ WIDGET_HTML = """<!DOCTYPE html>
   }
 
   // --------------------------------------------------------------------------
-  // Opacity Level Changer
+  // Native Free Window Dragging & Opacity Level Changer
   // --------------------------------------------------------------------------
+  function startWindowDrag(e) {
+    if (e.button !== 0) return;
+    if (e.target && e.target.closest('button, input, select, a, .scan-pill')) return;
+    if (window.pywebview && window.pywebview.api && window.pywebview.api.start_drag) {
+      window.pywebview.api.start_drag();
+    }
+  }
+
   function changeOpacity(val) {
-    const alpha = (val / 100).toFixed(2);
+    const num = parseInt(val, 10) || 88;
+    const alpha = (num / 100).toFixed(2);
     document.documentElement.style.setProperty('--bg-glass-alpha', alpha);
-    document.getElementById('opacityVal').innerText = `${val}%`;
-    localStorage.setItem('synop_opacity_val', val);
+    document.getElementById('opacityVal').innerText = `${num}%`;
+    localStorage.setItem('synop_opacity_val', String(num));
+    if (window.pywebview && window.pywebview.api && window.pywebview.api.set_opacity) {
+      window.pywebview.api.set_opacity(num);
+    }
   }
 
   function initSavedOpacity() {
@@ -2378,6 +2532,26 @@ WIDGET_HTML = """<!DOCTYPE html>
         <span class="legend-item"><span class="legend-dot dot-late"></span>${lateStations} Late</span>
         <span class="legend-item"><span class="legend-dot dot-missing"></span>${missingStations} Miss</span>
       `;
+    }
+
+    // Update Mini-Widget Status Bar (shown when minimized via compact button)
+    const miniBar = document.getElementById('miniStatusBar');
+    const miniText = document.getElementById('miniStatusText');
+    if (miniBar && miniText) {
+      miniBar.classList.remove('mini-ok', 'mini-early', 'mini-late', 'mini-missing');
+      if (missingStations > 0) {
+        miniBar.classList.add('mini-missing');
+        miniText.innerText = `✕ Missing Synop (${missingStations} Stn${missingStations > 1 ? 's' : ''})`;
+      } else if (lateStations > 0) {
+        miniBar.classList.add('mini-late');
+        miniText.innerText = `⏰ Late Synop (${lateStations} Stn${lateStations > 1 ? 's' : ''})`;
+      } else if (earlyStations > 0) {
+        miniBar.classList.add('mini-early');
+        miniText.innerText = `⚡ Early Synop (${earlyStations} Stn${earlyStations > 1 ? 's' : ''})`;
+      } else {
+        miniBar.classList.add('mini-ok');
+        miniText.innerText = `✓ All Good (${okStations}/${data.stations.length} OK)`;
+      }
     }
 
     // Refresh drilldown if active
@@ -2690,6 +2864,8 @@ WIDGET_HTML = """<!DOCTYPE html>
   initSavedOpacity();
 
   window.addEventListener('pywebviewready', () => {
+    const saved = localStorage.getItem('synop_opacity_val') || '88';
+    changeOpacity(saved);
     loadData();
   });
 </script>
@@ -2722,13 +2898,18 @@ def main():
         y=pos_y,
         resizable=True,
         frameless=True,
-        easy_drag=True,
+        easy_drag=False,
         shadow=True,
         on_top=True,
-        transparent=True,
+        transparent=False,
         background_color="#0F172A",
     )
-    webview.start(debug=False)
+
+    def _on_started():
+        apply_window_chrome()
+        api.set_opacity(88)
+
+    webview.start(func=_on_started, debug=False)
 
 
 if __name__ == "__main__":
