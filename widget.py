@@ -2165,12 +2165,24 @@ WIDGET_HTML = """<!DOCTYPE html>
   let isPinned = true;
   let isCompact = false;
   let isSoundEnabled = true;
-  let currentScanSecs = 60;
-  let scanRemainingSecs = 60;
+  let currentScanSecs = 900;
+  let scanRemainingSecs = 900;
+  let hasHydratedTimer = false;
+  let isIdleMode = false;
   let scanTimerInterval = null;
   let lastData = null;
   let activeDrilldownId = null;
   let stationsOrder = [];
+
+  function renderCountdownText() {
+    const mins = Math.floor(Math.max(0, scanRemainingSecs) / 60);
+    const secs = Math.max(0, scanRemainingSecs) % 60;
+    const timeStr = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+    const el = document.getElementById('scanCountdown');
+    if (el) {
+      el.innerText = isIdleMode ? `Idle ${timeStr}` : `Scan in ${timeStr}`;
+    }
+  }
 
   // --------------------------------------------------------------------------
   // Realtime Clocks & Scan Countdown
@@ -2189,15 +2201,14 @@ WIDGET_HTML = """<!DOCTYPE html>
     document.getElementById('clockIst').innerText = `${istHours}:${istMins}:${istSecs} IST`;
 
     // Scan countdown
-    scanRemainingSecs--;
-    if (scanRemainingSecs <= 0) {
-      scanRemainingSecs = currentScanSecs;
-      loadData();
+    if (hasHydratedTimer) {
+      scanRemainingSecs--;
+      if (scanRemainingSecs <= 0) {
+        scanRemainingSecs = currentScanSecs;
+        loadData();
+      }
+      renderCountdownText();
     }
-    const mins = Math.floor(scanRemainingSecs / 60);
-    const secs = scanRemainingSecs % 60;
-    const timeStr = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
-    document.getElementById('scanCountdown').innerText = `Scan in ${timeStr}`;
   }
   setInterval(updateClocks, 1000);
   updateClocks();
@@ -2333,10 +2344,13 @@ WIDGET_HTML = """<!DOCTYPE html>
 
     const ws = data.window_status || {};
     const targetSecs = ws.target_poll_seconds || 60;
-    if (currentScanSecs !== targetSecs) {
+    isIdleMode = (currentPollingMode === 'dynamic' && !ws.is_expectation_window);
+    if (!hasHydratedTimer || currentScanSecs !== targetSecs) {
       currentScanSecs = targetSecs;
-      if (scanRemainingSecs > targetSecs) scanRemainingSecs = targetSecs;
+      scanRemainingSecs = targetSecs;
+      hasHydratedTimer = true;
     }
+    renderCountdownText();
 
     const timingTag = document.getElementById('timingVal');
     if (timingTag) {
