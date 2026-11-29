@@ -200,7 +200,10 @@ class TimestampSyncManager:
         if not force and self.last_remote_fetch and (now_utc - self.last_remote_fetch).total_seconds() < 45:
             return
         try:
-            resp = requests.get(cfg["read_url"], timeout=4)
+            cache_bust = int(now_utc.timestamp() // 30)
+            url = cfg["read_url"]
+            sep = "&" if "?" in url else "?"
+            resp = requests.get(f"{url}{sep}t={cache_bust}", headers={"Cache-Control": "no-cache"}, timeout=4)
             if resp.status_code == 200:
                 remote_data = resp.json()
                 remote_ts = remote_data.get("station_timestamps", {})
@@ -1961,31 +1964,18 @@ WIDGET_HTML = """<!DOCTYPE html>
       </div>
     </div>
 
-    <!-- Shared Timestamps JSON Sync -->
+    <!-- Shared Timestamps Sync (Cloud Feed + Local Cache) -->
     <div class="setting-group">
       <div class="setting-label-row">
-        <span>Shared Timestamps JSON</span>
+        <span>Shared Timestamps Sync</span>
         <span class="setting-val-tag" id="syncCountTag">0 saved</span>
       </div>
-      <label class="setting-check-row" style="margin-top: 0; margin-bottom: 5px;">
-        <span>Sync past arrival timings via JSON</span>
-        <input type="checkbox" id="cfgSyncEnabled" checked onchange="applySyncConfig()">
+      <label class="setting-check-row" style="margin-top: 2px;">
+        <span>Sync past arrival timings automatically</span>
+        <input type="checkbox" id="cfgSyncEnabled" checked onchange="toggleSyncEnabled(this.checked)">
       </label>
-      <div class="setting-field" style="margin-bottom: 4px;">
-        <label>Shared Feed URL (Read)</label>
-        <input type="text" class="setting-input" id="cfgReadUrl" placeholder="https://raw.githubusercontent.com/.../shared_timestamps.json">
-      </div>
-      <div class="setting-field" style="margin-bottom: 4px;">
-        <label>Publish URL (Optional POST / GitHub API)</label>
-        <input type="text" class="setting-input" id="cfgPublishUrl" placeholder="Optional webhook or GitHub contents API URL">
-      </div>
-      <div class="setting-field" style="margin-bottom: 5px;">
-        <label>Auth Token (Optional, local only)</label>
-        <input type="password" class="setting-input" id="cfgPublishToken" placeholder="Leave blank if public/unauthenticated">
-      </div>
-      <div style="display: flex; gap: 4px;">
-        <button class="btn-sort" style="flex: 1;" onclick="applySyncConfig(true)">💾 Save Sync</button>
-        <button class="btn-sort" style="flex: 1;" onclick="pushTimestampsNow()">☁️ Push Now</button>
+      <div style="font-size: 0.62rem; color: var(--text-muted); margin-top: 4px;">
+        Fetches shared station arrival times from the cloud feed and records live arrivals locally.
       </div>
     </div>
 
@@ -2210,8 +2200,6 @@ WIDGET_HTML = """<!DOCTYPE html>
     const si = data.sync_info || {};
     if (document.getElementById('cfgSyncEnabled')) {
       document.getElementById('cfgSyncEnabled').checked = Boolean(si.enabled !== false);
-      if (si.read_url !== undefined) document.getElementById('cfgReadUrl').value = si.read_url || '';
-      if (si.publish_url !== undefined) document.getElementById('cfgPublishUrl').value = si.publish_url || '';
       document.getElementById('syncCountTag').innerText = `${si.recorded_count || 0} saved`;
     }
 
@@ -2277,29 +2265,10 @@ WIDGET_HTML = """<!DOCTYPE html>
     }
   }
 
-  async function applySyncConfig(showAlert) {
-    const payload = {
-      enabled: document.getElementById('cfgSyncEnabled').checked,
-      read_url: document.getElementById('cfgReadUrl').value.trim(),
-      publish_url: document.getElementById('cfgPublishUrl').value.trim(),
-    };
-    const tok = document.getElementById('cfgPublishToken').value.trim();
-    if (tok) payload.publish_token = tok;
+  async function toggleSyncEnabled(enabled) {
     if (window.pywebview && window.pywebview.api) {
-      await window.pywebview.api.save_sync_config(JSON.stringify(payload));
-      if (showAlert) alert('Sync settings saved!');
+      await window.pywebview.api.save_sync_config(JSON.stringify({ enabled: Boolean(enabled) }));
       triggerRefresh();
-    }
-  }
-
-  async function pushTimestampsNow() {
-    if (window.pywebview && window.pywebview.api) {
-      const res = JSON.parse(await window.pywebview.api.push_timestamps_now());
-      if (res.success) {
-        alert('Publishing timestamps JSON in background!');
-      } else {
-        alert(res.error || 'Failed to push timestamps.');
-      }
     }
   }
 
