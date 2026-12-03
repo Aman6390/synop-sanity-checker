@@ -110,6 +110,7 @@ DEFAULT_POLLING_SETTINGS = {
 DEFAULT_UI_SETTINGS = {
     "opacity": 88,
     "sound_enabled": True,
+    "notify_new_synop": True,
     "is_pinned": True,
     "is_compact": False,
     "window_x": None,
@@ -937,6 +938,12 @@ class WidgetAPI:
         """Persists late synop audio mute/unmute state to disk."""
         val = bool(enabled)
         backend_instance.save_ui_settings({"sound_enabled": val})
+        return val
+
+    def set_notify_new_synop(self, enabled: bool) -> bool:
+        """Persists calm new-SYNOP arrival chime toggle to disk."""
+        val = bool(enabled)
+        backend_instance.save_ui_settings({"notify_new_synop": val})
         return val
 
     def toggle_pin(self) -> bool:
@@ -2165,14 +2172,21 @@ WIDGET_HTML = """<!DOCTYPE html>
       </div>
     </div>
 
-    <!-- Sound Alert Setting -->
+    <!-- Sound Alert Settings -->
     <div class="setting-group">
       <div class="setting-label-row">
-        <span>Late Synop Chime</span>
-        <button class="btn-back" style="font-size: 0.60rem; padding: 1px 6px;" onclick="testAlertSound()">🔊 Test Sound</button>
+        <span>Sound Notifications</span>
+        <div style="display: flex; gap: 4px;">
+          <button class="btn-back" style="font-size: 0.58rem; padding: 1px 6px;" onclick="testCalmSound()">🎵 Test Calm</button>
+          <button class="btn-back" style="font-size: 0.58rem; padding: 1px 6px;" onclick="testAlertSound()">🔊 Test Late</button>
+        </div>
       </div>
-      <div style="font-size: 0.65rem; color: var(--text-muted);">
-        Plays an acoustic notification when a station is detected late or missing.
+      <label class="setting-check-row" style="margin-top: 2px;">
+        <span>Calm chime when any new SYNOP arrives</span>
+        <input type="checkbox" id="cfgNotifyNewSynop" checked onchange="toggleNotifyNewSynop(this.checked)">
+      </label>
+      <div style="font-size: 0.62rem; color: var(--text-muted); margin-top: 4px;">
+        Plays a gentle harmonic tone for new arrivals and a repeating chime when a station is late/missing.
       </div>
     </div>
 
@@ -2258,16 +2272,58 @@ WIDGET_HTML = """<!DOCTYPE html>
   updateClocks();
 
   // --------------------------------------------------------------------------
-  // Web Audio Synthesizer (Continuous Chime Until Acknowledged)
+  // Web Audio Synthesizer (Calm Arrival Tone + Late Alert Chime)
   // --------------------------------------------------------------------------
   let alertLoopInterval = null;
   let currentAlertSig = null;
   let acknowledgedAlertSig = null;
+  let isNotifyNewEnabled = true;
+  let hasBaselineSync = false;
+  const knownReceivedSlots = new Set();
+  let sharedAudioCtx = null;
+
+  function getAudioCtx() {
+    if (!sharedAudioCtx) {
+      sharedAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    }
+    if (sharedAudioCtx.state === 'suspended') {
+      sharedAudioCtx.resume().catch(() => {});
+    }
+    return sharedAudioCtx;
+  }
+
+  function playCalmArrivalSound(force) {
+    if (!force && (!isSoundEnabled || !isNotifyNewEnabled)) return;
+    try {
+      const ctx = getAudioCtx();
+      const now = ctx.currentTime;
+      // Soft soothing harmonic arpeggio (C5 -> G5 soft sine bloom)
+      const notes = [
+        { freq: 523.25, start: 0.0, dur: 0.42, peak: 0.075 },
+        { freq: 783.99, start: 0.11, dur: 0.55, peak: 0.065 },
+      ];
+      notes.forEach(n => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(n.freq, now + n.start);
+        gain.gain.setValueAtTime(0.0001, now + n.start);
+        gain.gain.linearRampToValueAtTime(n.peak, now + n.start + 0.035);
+        gain.gain.exponentialRampToValueAtTime(0.0005, now + n.start + n.dur);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + n.start);
+        osc.stop(now + n.start + n.dur + 0.02);
+      });
+    } catch(e) {
+      console.warn('Calm audio synthesis unavailable:', e);
+    }
+  }
 
   function playAlertSound() {
     if (!isSoundEnabled) return;
     try {
-      const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const audioCtx = getAudioCtx();
       const osc = audioCtx.createOscillator();
       const gain = audioCtx.createGain();
       osc.type = 'sine';
@@ -2312,6 +2368,17 @@ WIDGET_HTML = """<!DOCTYPE html>
 
   function testAlertSound() {
     playAlertSound();
+  }
+
+  function testCalmSound() {
+    playCalmArrivalSound(true);
+  }
+
+  async function toggleNotifyNewSynop(enabled) {
+    isNotifyNewEnabled = Boolean(enabled);
+    if (window.pywebview && window.pywebview.api && window.pywebview.api.set_notify_new_synop) {
+      await window.pywebview.api.set_notify_new_synop(isNotifyNewEnabled);
+    }
   }
 
   function applySoundUI(enabled) {
@@ -2432,6 +2499,11 @@ WIDGET_HTML = """<!DOCTYPE html>
     if (ui.sound_enabled !== undefined) {
       applySoundUI(Boolean(ui.sound_enabled));
     }
+    if (ui.notify_new_synop !== undefined) {
+      isNotifyNewEnabled = Boolean(ui.notify_new_synop);
+      const notifyEl = document.getElementById('cfgNotifyNewSynop');
+      if (notifyEl) notifyEl.checked = isNotifyNewEnabled;
+    }
     if (ui.is_pinned !== undefined) {
       isPinned = Boolean(ui.is_pinned);
       const pinBtn = document.getElementById('btnPin');
@@ -2521,6 +2593,7 @@ WIDGET_HTML = """<!DOCTYPE html>
     const alerts = data.late_alerts || [];
     const banner = document.getElementById('alertBanner');
     const bannerText = document.getElementById('alertBannerText');
+    let urgentRinging = false;
 
     if (alerts.length > 0) {
       const topAlert = alerts[0];
@@ -2528,6 +2601,7 @@ WIDGET_HTML = """<!DOCTYPE html>
       bannerText.innerText = `⚠️ ${topAlert.station_name} sent Late Synop (${topAlert.hour.slice(0,2)}Z)`;
       banner.classList.add('show');
       if (currentAlertSig !== acknowledgedAlertSig) {
+        urgentRinging = true;
         startContinuousAlert();
       }
     } else {
@@ -2535,6 +2609,32 @@ WIDGET_HTML = """<!DOCTYPE html>
       acknowledgedAlertSig = null;
       stopContinuousAlert();
       banner.classList.remove('show');
+    }
+
+    // Detect newly received SYNOPs and play calm arrival tone
+    let newlyReceivedCount = 0;
+    const currentReceivedKeys = new Set();
+    (data.stations || []).forEach(st => {
+      (st.slots || []).forEach(slot => {
+        if (slot.received) {
+          const slotKey = `${st.id}_${slot.hour}`;
+          currentReceivedKeys.add(slotKey);
+          if (hasBaselineSync && !knownReceivedSlots.has(slotKey)) {
+            newlyReceivedCount++;
+          }
+          knownReceivedSlots.add(slotKey);
+        }
+      });
+    });
+    for (const oldKey of knownReceivedSlots) {
+      if (!currentReceivedKeys.has(oldKey)) {
+        knownReceivedSlots.delete(oldKey);
+      }
+    }
+    if (!hasBaselineSync) {
+      hasBaselineSync = true;
+    } else if (newlyReceivedCount > 0 && !urgentRinging) {
+      playCalmArrivalSound(false);
     }
 
     // Render Station Boxes (3x4 Grid)
