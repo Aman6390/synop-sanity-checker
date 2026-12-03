@@ -107,6 +107,15 @@ DEFAULT_POLLING_SETTINGS = {
     "early_exit_on_complete": True,  # drop to idle as soon as all stations report
 }
 
+DEFAULT_UI_SETTINGS = {
+    "opacity": 88,
+    "sound_enabled": True,
+    "is_pinned": True,
+    "is_compact": False,
+    "window_x": None,
+    "window_y": None,
+}
+
 DEFAULT_SYNC_CONFIG = {
     "enabled": True,
     "read_url": "https://raw.githubusercontent.com/Aman6390/synop-sanity-checker/main/shared_timestamps.json",
@@ -285,6 +294,29 @@ class WidgetBackend:
         self.fetcher = AMSSFetcher()
         self.sync_mgr = TimestampSyncManager()
         self.polling_cfg_path = get_app_data_file("polling_settings.json")
+        self.ui_cfg_path = get_app_data_file("ui_settings.json")
+
+    def load_ui_settings(self) -> Dict[str, Any]:
+        cfg = dict(DEFAULT_UI_SETTINGS)
+        if os.path.exists(self.ui_cfg_path):
+            try:
+                with open(self.ui_cfg_path, "r", encoding="utf-8") as f:
+                    cfg.update(json.load(f))
+            except Exception as e:
+                logger.warning(f"Failed loading UI settings: {e}")
+        return cfg
+
+    def save_ui_settings(self, updates: Dict[str, Any]) -> Dict[str, Any]:
+        cfg = self.load_ui_settings()
+        for k in DEFAULT_UI_SETTINGS:
+            if k in updates:
+                cfg[k] = updates[k]
+        try:
+            with open(self.ui_cfg_path, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, indent=2)
+        except Exception as e:
+            logger.error(f"Failed saving UI settings: {e}")
+        return cfg
 
     def load_polling_settings(self) -> Dict[str, Any]:
         cfg = dict(DEFAULT_POLLING_SETTINGS)
@@ -581,6 +613,7 @@ class WidgetBackend:
                 "last_fetch_iso": now_utc.isoformat(),
                 "window_status": window_status,
                 "polling_settings": polling_settings,
+                "ui_settings": self.load_ui_settings(),
                 "startup_enabled": is_startup_enabled(),
                 "sync_info": {
                     "enabled": sync_cfg.get("enabled", True),
@@ -769,8 +802,9 @@ class WidgetAPI:
     """JS API exposed to the frontend inside pywebview."""
 
     def __init__(self):
-        self.is_pinned: bool = True
-        self.is_compact: bool = False
+        ui = backend_instance.load_ui_settings()
+        self.is_pinned: bool = bool(ui.get("is_pinned", True))
+        self.is_compact: bool = bool(ui.get("is_compact", False))
         self.full_height: int = 470
         self.compact_height: int = 104
         self.width: int = 350
@@ -881,12 +915,14 @@ class WidgetAPI:
             except Exception:
                 pass
 
-    def set_opacity(self, percent: int) -> None:
-        """Applies OS-level window translucency cleanly without white border artifacts."""
+    def set_opacity(self, percent: int, persist: bool = True) -> None:
+        """Applies OS-level window translucency cleanly and persists it to disk."""
+        pct = max(30, min(100, int(percent)))
+        if persist:
+            backend_instance.save_ui_settings({"opacity": pct})
         if os.name != "nt":
             return
         try:
-            pct = max(30, min(100, int(percent)))
             alpha = int(round((pct / 100.0) * 255))
             hwnd = get_widget_hwnd()
             if hwnd:
@@ -897,10 +933,17 @@ class WidgetAPI:
         except Exception as e:
             logger.debug(f"set_opacity skipped: {e}")
 
+    def set_sound_enabled(self, enabled: bool) -> bool:
+        """Persists late synop audio mute/unmute state to disk."""
+        val = bool(enabled)
+        backend_instance.save_ui_settings({"sound_enabled": val})
+        return val
+
     def toggle_pin(self) -> bool:
         """Toggles always-on-top behavior asynchronously without blocking the UI thread."""
         self.is_pinned = not self.is_pinned
         pinned = self.is_pinned
+        backend_instance.save_ui_settings({"is_pinned": pinned})
 
         # 1. Update WinForms Form.TopMost asynchronously on the WinForms UI thread (no deadlock)
         if _widget_window:
@@ -931,6 +974,7 @@ class WidgetAPI:
     def toggle_compact(self) -> bool:
         """Toggles between full station view and compact single-bar glance view."""
         self.is_compact = not self.is_compact
+        backend_instance.save_ui_settings({"is_compact": self.is_compact})
         target_height = self.compact_height if self.is_compact else self.full_height
         hwnd = get_widget_hwnd()
         if hwnd:
@@ -2270,9 +2314,10 @@ WIDGET_HTML = """<!DOCTYPE html>
     playAlertSound();
   }
 
-  function toggleSound() {
-    isSoundEnabled = !isSoundEnabled;
+  function applySoundUI(enabled) {
+    isSoundEnabled = Boolean(enabled);
     const btn = document.getElementById('btnSound');
+    if (!btn) return;
     if (isSoundEnabled) {
       btn.innerText = '🔔';
       btn.classList.add('alert-on');
@@ -2286,7 +2331,13 @@ WIDGET_HTML = """<!DOCTYPE html>
       btn.title = 'Late Synop Audio Alert: MUTED';
       stopContinuousAlert();
     }
-    localStorage.setItem('synop_sound_alert', isSoundEnabled ? '1' : '0');
+  }
+
+  function toggleSound() {
+    applySoundUI(!isSoundEnabled);
+    if (window.pywebview && window.pywebview.api && window.pywebview.api.set_sound_enabled) {
+      window.pywebview.api.set_sound_enabled(isSoundEnabled);
+    }
   }
 
   // --------------------------------------------------------------------------
@@ -2300,21 +2351,15 @@ WIDGET_HTML = """<!DOCTYPE html>
     }
   }
 
-  function changeOpacity(val) {
+  function changeOpacity(val, skipPersist) {
     const num = parseInt(val, 10) || 88;
     const alpha = (num / 100).toFixed(2);
     document.documentElement.style.setProperty('--bg-glass-alpha', alpha);
     document.getElementById('opacityVal').innerText = `${num}%`;
-    localStorage.setItem('synop_opacity_val', String(num));
+    document.getElementById('opacitySlider').value = String(num);
     if (window.pywebview && window.pywebview.api && window.pywebview.api.set_opacity) {
-      window.pywebview.api.set_opacity(num);
+      window.pywebview.api.set_opacity(num, !skipPersist);
     }
-  }
-
-  function initSavedOpacity() {
-    const saved = localStorage.getItem('synop_opacity_val') || '88';
-    document.getElementById('opacitySlider').value = saved;
-    changeOpacity(saved);
   }
 
   // --------------------------------------------------------------------------
@@ -2377,6 +2422,29 @@ WIDGET_HTML = """<!DOCTYPE html>
       document.getElementById('cfgStartAtBoot').checked = enabled;
       const tag = document.getElementById('startupStatusTag');
       if (tag) tag.innerText = enabled ? 'Enabled' : 'Disabled';
+    }
+
+    // Hydrate Persistent UI Settings (Opacity, Sound, Pin, Compact)
+    const ui = data.ui_settings || {};
+    if (ui.opacity !== undefined) {
+      changeOpacity(ui.opacity, true);
+    }
+    if (ui.sound_enabled !== undefined) {
+      applySoundUI(Boolean(ui.sound_enabled));
+    }
+    if (ui.is_pinned !== undefined) {
+      isPinned = Boolean(ui.is_pinned);
+      const pinBtn = document.getElementById('btnPin');
+      if (pinBtn) {
+        pinBtn.classList.toggle('active', isPinned);
+        pinBtn.innerText = isPinned ? '📌' : '📍';
+      }
+    }
+    if (ui.is_compact !== undefined) {
+      isCompact = Boolean(ui.is_compact);
+      document.body.classList.toggle('compact-mode', isCompact);
+      const cmpBtn = document.getElementById('btnCompact');
+      if (cmpBtn) cmpBtn.innerText = isCompact ? '🗖' : '🗕';
     }
   }
 
@@ -2874,12 +2942,7 @@ WIDGET_HTML = """<!DOCTYPE html>
     }
   }
 
-  // Initial load
-  initSavedOpacity();
-
   window.addEventListener('pywebviewready', () => {
-    const saved = localStorage.getItem('synop_opacity_val') || '88';
-    changeOpacity(saved);
     loadData();
   });
 </script>
@@ -2892,15 +2955,24 @@ WIDGET_HTML = """<!DOCTYPE html>
 def main():
     global _widget_window
     api = WidgetAPI()
+    ui = backend_instance.load_ui_settings()
+
     screen_width, screen_height = 1920, 1080
     if webview.screens:
         primary = webview.screens[0]
         screen_width, screen_height = primary.width, primary.height
 
-    widget_w = 350
-    widget_h = 470
-    pos_x = max(20, screen_width - widget_w - 24)
-    pos_y = max(20, screen_height - widget_h - 54)
+    widget_w = api.width
+    widget_h = api.compact_height if ui.get("is_compact") else api.full_height
+
+    saved_x = ui.get("window_x")
+    saved_y = ui.get("window_y")
+    if isinstance(saved_x, (int, float)) and isinstance(saved_y, (int, float)):
+        pos_x = max(0, min(int(saved_x), max(0, screen_width - 100)))
+        pos_y = max(0, min(int(saved_y), max(0, screen_height - 100)))
+    else:
+        pos_x = max(20, screen_width - widget_w - 24)
+        pos_y = max(20, screen_height - api.full_height - 54)
 
     _widget_window = webview.create_window(
         title="IMD SYNOP SLA Widget",
@@ -2914,16 +2986,33 @@ def main():
         frameless=True,
         easy_drag=False,
         shadow=True,
-        on_top=True,
+        on_top=bool(ui.get("is_pinned", True)),
         transparent=False,
         background_color="#0F172A",
     )
 
+    def _save_pos(*_args):
+        try:
+            if _widget_window:
+                x, y = _widget_window.x, _widget_window.y
+                if x is not None and y is not None and x > -30000 and y > -30000:
+                    backend_instance.save_ui_settings({"window_x": int(x), "window_y": int(y)})
+        except Exception:
+            pass
+
+    _widget_window.events.moved += _save_pos
+    _widget_window.events.closing += _save_pos
+
     def _on_started():
         apply_window_chrome()
-        api.set_opacity(88)
+        api.set_opacity(ui.get("opacity", 88), persist=False)
 
-    webview.start(func=_on_started, debug=False)
+    webview.start(
+        func=_on_started,
+        private_mode=False,
+        storage_path=get_app_data_file("webview_storage"),
+        debug=False,
+    )
 
 
 if __name__ == "__main__":
