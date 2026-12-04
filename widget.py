@@ -474,24 +474,93 @@ class WidgetBackend:
     def fetch_and_evaluate(self) -> Dict[str, Any]:
         raw_text = None
         source = "AMSS Delhi Live"
+        now_utc = datetime.now(timezone.utc)
+        polling_settings = self.load_polling_settings()
+        stations = self.load_stations_config()
+
         try:
             raw_text = self.fetcher.fetch_live_data()
         except Exception as e:
-            logger.warning(f"Live fetch failed ({e}), falling back to local dump...")
-            dump_file = get_dump_path()
-            if os.path.exists(dump_file):
-                with open(dump_file, "r", encoding="utf-8", errors="ignore") as f:
-                    raw_text = f.read()
-                source = "Local GTS Dump (Backup)"
-            else:
-                source = "Offline (No Data)"
+            logger.warning(f"Live fetch failed ({e}); entering offline mode.")
+            offline_ws = {
+                "mode": polling_settings.get("mode", "dynamic"),
+                "is_active": False,
+                "is_expectation_window": False,
+                "all_complete": False,
+                "cycle": "Offline",
+                "target_poll_seconds": 30,
+                "status_text": "Offline · Retrying 30s",
+            }
+            if self.cached_data and self.cached_data.get("stations"):
+                offline_payload = dict(self.cached_data)
+                offline_payload.update({
+                    "success": True,
+                    "is_offline": True,
+                    "source": "Offline (Last Cached)",
+                    "window_status": offline_ws,
+                    "polling_settings": polling_settings,
+                    "ui_settings": self.load_ui_settings(),
+                    "startup_enabled": is_startup_enabled(),
+                    "late_alerts": [],
+                })
+                return offline_payload
+
+            placeholder_stations = []
+            for st_cfg in stations:
+                st_id = st_cfg["id"]
+                placeholder_stations.append({
+                    "id": st_id,
+                    "name": st_cfg.get("name", st_id),
+                    "state": st_cfg.get("state", ""),
+                    "required_count": len(st_cfg.get("required_hours", SYNOPTIC_HOURS)),
+                    "overall_status": "OFFLINE",
+                    "offline": True,
+                    "counts": {"on_time": 0, "early": 0, "late": 0, "missing": 0},
+                    "slots": [
+                        {
+                            "hour": h,
+                            "label": f"{h[:2]}Z",
+                            "status": "AWAITING",
+                            "severity": "muted",
+                            "badge_text": "Offline",
+                            "received": False,
+                            "transmission_count": 0,
+                            "duplicate_type": "NONE",
+                            "duplicate_badge": "",
+                            "delta_minutes": None,
+                            "filing_time": "",
+                            "first_seen_time": "",
+                            "first_seen_delta": None,
+                            "raw_synop": "",
+                            "reports": [],
+                        }
+                        for h in SYNOPTIC_HOURS
+                    ],
+                })
+
+            sync_cfg = self.sync_mgr.load_config()
+            return {
+                "success": True,
+                "is_offline": True,
+                "source": "Offline (No Internet)",
+                "total_bulletins": 0,
+                "last_fetch_iso": now_utc.isoformat(),
+                "window_status": offline_ws,
+                "polling_settings": polling_settings,
+                "ui_settings": self.load_ui_settings(),
+                "startup_enabled": is_startup_enabled(),
+                "sync_info": {
+                    "enabled": sync_cfg.get("enabled", True),
+                    "recorded_count": len(self.sync_mgr.timestamps),
+                },
+                "late_alerts": [],
+                "metrics": {"total_stations": len(stations), "on_time_slots": 0, "late_slots": 0, "missing_slots": 0, "early_slots": 0},
+                "stations": placeholder_stations,
+            }
 
         if raw_text:
             parsed = GTSParser.parse_bulletin_stream(raw_text)
-            now_utc = datetime.now(timezone.utc)
             date_str = now_utc.strftime("%Y-%m-%d")
-            polling_settings = self.load_polling_settings()
-            stations = self.load_stations_config()
 
             # Sync remote shared timestamps & prune old >48h entries
             self.sync_mgr.fetch_remote()
@@ -609,6 +678,7 @@ class WidgetBackend:
             sync_cfg = self.sync_mgr.load_config()
             self.cached_data = {
                 "success": True,
+                "is_offline": False,
                 "source": source,
                 "total_bulletins": parsed.get("total_bulletins", 0),
                 "last_fetch_iso": now_utc.isoformat(),
@@ -1140,6 +1210,28 @@ WIDGET_HTML = """<!DOCTYPE html>
     50% { opacity: 0.4; transform: scale(0.85); }
   }
 
+  .pulse-dot.offline {
+    background-color: #64748B;
+    box-shadow: 0 0 4px rgba(100, 116, 139, 0.5);
+    animation: none;
+  }
+
+  .offline-banner {
+    display: none;
+    background: linear-gradient(90deg, rgba(71, 85, 105, 0.55), rgba(51, 65, 85, 0.45));
+    border-bottom: 1px solid rgba(148, 163, 184, 0.35);
+    padding: 4px 10px;
+    font-size: 0.66rem;
+    font-weight: 600;
+    color: #E2E8F0;
+    cursor: pointer;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .offline-banner.show {
+    display: flex;
+  }
+
   .controls-area {
     display: flex;
     align-items: center;
@@ -1452,6 +1544,13 @@ WIDGET_HTML = """<!DOCTYPE html>
     box-shadow: 0 4px 14px rgba(239, 68, 68, 0.40);
   }
 
+  /* Slate: Offline (No Internet) */
+  .station-box.box-offline {
+    background: linear-gradient(145deg, rgba(71, 85, 105, 0.24), rgba(30, 41, 59, 0.18));
+    border: 1px solid rgba(148, 163, 184, 0.30);
+    box-shadow: none;
+  }
+
   .box-top {
     display: flex;
     align-items: center;
@@ -1483,6 +1582,7 @@ WIDGET_HTML = """<!DOCTYPE html>
   .tag-early { background: rgba(234, 179, 8, 0.35); color: #FEF08A; }
   .tag-late { background: rgba(249, 115, 22, 0.38); color: #FED7AA; }
   .tag-missing { background: rgba(239, 68, 68, 0.40); color: #FECACA; }
+  .tag-offline { background: rgba(100, 116, 139, 0.35); color: #CBD5E1; }
 
   .box-name {
     font-size: 0.72rem;
@@ -1960,12 +2060,18 @@ WIDGET_HTML = """<!DOCTYPE html>
     border: 1px solid rgba(239, 68, 68, 0.75);
     color: #FECACA;
   }
+  .mini-status-bar.mini-offline {
+    background: linear-gradient(135deg, rgba(71, 85, 105, 0.45), rgba(30, 41, 59, 0.35));
+    border: 1px solid rgba(148, 163, 184, 0.45);
+    color: #E2E8F0;
+  }
 
   /* Compact Mode Adjustments */
   body.compact-mode #viewMatrix,
   body.compact-mode #viewDrilldown,
   body.compact-mode #viewSettings,
-  body.compact-mode .alert-banner {
+  body.compact-mode .alert-banner,
+  body.compact-mode .offline-banner {
     display: none !important;
   }
 
@@ -1987,7 +2093,7 @@ WIDGET_HTML = """<!DOCTYPE html>
     <div class="title-area">
       <span class="title-icon">🌤️</span>
       <span class="title-text">IMD SYNOP</span>
-      <span class="pulse-dot" title="Live Observation Active"></span>
+      <span class="pulse-dot" id="livePulseDot" title="Live Observation Active"></span>
     </div>
     <div class="controls-area">
       <button class="btn-control alert-on" id="btnSound" title="Toggle Late Synop Audio Alert" onclick="toggleSound()">🔔</button>
@@ -2014,6 +2120,12 @@ WIDGET_HTML = """<!DOCTYPE html>
   <div class="mini-status-bar mini-ok" id="miniStatusBar" onclick="toggleCompact()" title="Click to expand full grid">
     <span id="miniStatusText">✓ All Good · Syncing...</span>
     <span style="font-size: 0.62rem; opacity: 0.85;">Expand 🗖</span>
+  </div>
+
+  <!-- Offline Banner (shown when internet / AMSS is unreachable) -->
+  <div class="offline-banner" id="offlineBanner" onclick="triggerRefresh()" title="Click to retry connection">
+    <span id="offlineBannerText">📡 No Internet · Reconnecting...</span>
+    <span style="color: var(--accent-sky); font-weight: 700;">Retry ↻</span>
   </div>
 
   <!-- Alert Banner (shown when a station sends late synop) -->
@@ -2227,6 +2339,7 @@ WIDGET_HTML = """<!DOCTYPE html>
   let scanRemainingSecs = 900;
   let hasHydratedTimer = false;
   let isIdleMode = false;
+  let isOfflineMode = false;
   let scanTimerInterval = null;
   let lastData = null;
   let activeDrilldownId = null;
@@ -2238,7 +2351,8 @@ WIDGET_HTML = """<!DOCTYPE html>
     const timeStr = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
     const el = document.getElementById('scanCountdown');
     if (el) {
-      el.innerText = isIdleMode ? `Idle ${timeStr}` : `Scan in ${timeStr}`;
+      if (isOfflineMode) el.innerText = `Retry ${timeStr}`;
+      else el.innerText = isIdleMode ? `Idle ${timeStr}` : `Scan in ${timeStr}`;
     }
   }
 
@@ -2456,7 +2570,8 @@ WIDGET_HTML = """<!DOCTYPE html>
 
     const ws = data.window_status || {};
     const targetSecs = ws.target_poll_seconds || 60;
-    isIdleMode = (currentPollingMode === 'dynamic' && !ws.is_expectation_window);
+    isOfflineMode = Boolean(data.is_offline);
+    isIdleMode = (!isOfflineMode && currentPollingMode === 'dynamic' && !ws.is_expectation_window);
     if (!hasHydratedTimer || currentScanSecs !== targetSecs) {
       currentScanSecs = targetSecs;
       scanRemainingSecs = targetSecs;
@@ -2589,8 +2704,26 @@ WIDGET_HTML = """<!DOCTYPE html>
     stationsOrder = (data.stations || []).map(s => s.id);
     hydratePollingAndSyncUI(data);
 
-    // Check Late Alerts
-    const alerts = data.late_alerts || [];
+    const isOffline = Boolean(data.is_offline);
+    const pulseDot = document.getElementById('livePulseDot');
+    if (pulseDot) {
+      pulseDot.classList.toggle('offline', isOffline);
+      pulseDot.title = isOffline ? 'Offline - No Internet Connection' : 'Live Observation Active';
+    }
+
+    const offlineBanner = document.getElementById('offlineBanner');
+    const offlineBannerText = document.getElementById('offlineBannerText');
+    if (offlineBanner) {
+      offlineBanner.classList.toggle('show', isOffline);
+      if (isOffline && offlineBannerText) {
+        offlineBannerText.innerText = data.source === 'Offline (Last Cached)'
+          ? '📡 No Internet · Showing Last Cached Data'
+          : '📡 No Internet · Waiting to Connect';
+      }
+    }
+
+    // Check Late Alerts (suppressed while offline so disconnected net never triggers fake late alerts)
+    const alerts = isOffline ? [] : (data.late_alerts || []);
     const banner = document.getElementById('alertBanner');
     const bannerText = document.getElementById('alertBannerText');
     let urgentRinging = false;
@@ -2611,30 +2744,32 @@ WIDGET_HTML = """<!DOCTYPE html>
       banner.classList.remove('show');
     }
 
-    // Detect newly received SYNOPs and play calm arrival tone
-    let newlyReceivedCount = 0;
-    const currentReceivedKeys = new Set();
-    (data.stations || []).forEach(st => {
-      (st.slots || []).forEach(slot => {
-        if (slot.received) {
-          const slotKey = `${st.id}_${slot.hour}`;
-          currentReceivedKeys.add(slotKey);
-          if (hasBaselineSync && !knownReceivedSlots.has(slotKey)) {
-            newlyReceivedCount++;
+    // Detect newly received SYNOPs and play calm arrival tone (only when online)
+    if (!isOffline) {
+      let newlyReceivedCount = 0;
+      const currentReceivedKeys = new Set();
+      (data.stations || []).forEach(st => {
+        (st.slots || []).forEach(slot => {
+          if (slot.received) {
+            const slotKey = `${st.id}_${slot.hour}`;
+            currentReceivedKeys.add(slotKey);
+            if (hasBaselineSync && !knownReceivedSlots.has(slotKey)) {
+              newlyReceivedCount++;
+            }
+            knownReceivedSlots.add(slotKey);
           }
-          knownReceivedSlots.add(slotKey);
-        }
+        });
       });
-    });
-    for (const oldKey of knownReceivedSlots) {
-      if (!currentReceivedKeys.has(oldKey)) {
-        knownReceivedSlots.delete(oldKey);
+      for (const oldKey of knownReceivedSlots) {
+        if (!currentReceivedKeys.has(oldKey)) {
+          knownReceivedSlots.delete(oldKey);
+        }
       }
-    }
-    if (!hasBaselineSync) {
-      hasBaselineSync = true;
-    } else if (newlyReceivedCount > 0 && !urgentRinging) {
-      playCalmArrivalSound(false);
+      if (!hasBaselineSync) {
+        hasBaselineSync = true;
+      } else if (newlyReceivedCount > 0 && !urgentRinging) {
+        playCalmArrivalSound(false);
+      }
     }
 
     // Render Station Boxes (3x4 Grid)
@@ -2667,7 +2802,11 @@ WIDGET_HTML = """<!DOCTYPE html>
       let tagCls = 'tag-ok';
       let tagText = 'OK';
 
-      if (missingCount > 0) {
+      if (st.offline) {
+        boxCls = 'box-offline';
+        tagCls = 'tag-offline';
+        tagText = 'OFFLINE';
+      } else if (missingCount > 0) {
         boxCls = 'box-missing';
         tagCls = 'tag-missing';
         tagText = `${missingCount} MISS`;
@@ -2687,7 +2826,7 @@ WIDGET_HTML = """<!DOCTYPE html>
       }
 
       const receivedTotal = onTimeCount + earlyCount + lateCount;
-      const countText = expectedCount > 0 ? `${receivedTotal}/${expectedCount}` : '0/0';
+      const countText = st.offline ? '--' : (expectedCount > 0 ? `${receivedTotal}/${expectedCount}` : '0/0');
 
       boxesHtml += `
         <div class="station-box ${boxCls}" onclick="openDrilldown('${st.id}')" title="${st.name} (${st.id}) - Click for details">
@@ -2708,20 +2847,27 @@ WIDGET_HTML = """<!DOCTYPE html>
 
     const legendEl = document.getElementById('legendCounts');
     if (legendEl) {
-      legendEl.innerHTML = `
-        <span class="legend-item"><span class="legend-dot dot-ok"></span>${okStations} OK</span>
-        <span class="legend-item"><span class="legend-dot dot-early"></span>${earlyStations} Early</span>
-        <span class="legend-item"><span class="legend-dot dot-late"></span>${lateStations} Late</span>
-        <span class="legend-item"><span class="legend-dot dot-missing"></span>${missingStations} Miss</span>
-      `;
+      if (isOffline && data.stations.every(s => s.offline)) {
+        legendEl.innerHTML = `<span class="legend-item" style="color:#94A3B8;">📡 Offline · Waiting for Network</span>`;
+      } else {
+        legendEl.innerHTML = `
+          <span class="legend-item"><span class="legend-dot dot-ok"></span>${okStations} OK</span>
+          <span class="legend-item"><span class="legend-dot dot-early"></span>${earlyStations} Early</span>
+          <span class="legend-item"><span class="legend-dot dot-late"></span>${lateStations} Late</span>
+          <span class="legend-item"><span class="legend-dot dot-missing"></span>${missingStations} Miss</span>
+        `;
+      }
     }
 
     // Update Mini-Widget Status Bar (shown when minimized via compact button)
     const miniBar = document.getElementById('miniStatusBar');
     const miniText = document.getElementById('miniStatusText');
     if (miniBar && miniText) {
-      miniBar.classList.remove('mini-ok', 'mini-early', 'mini-late', 'mini-missing');
-      if (missingStations > 0) {
+      miniBar.classList.remove('mini-ok', 'mini-early', 'mini-late', 'mini-missing', 'mini-offline');
+      if (isOffline) {
+        miniBar.classList.add('mini-offline');
+        miniText.innerText = `📡 Offline · No Internet`;
+      } else if (missingStations > 0) {
         miniBar.classList.add('mini-missing');
         miniText.innerText = `✕ Missing Synop (${missingStations} Stn${missingStations > 1 ? 's' : ''})`;
       } else if (lateStations > 0) {
