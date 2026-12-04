@@ -869,6 +869,28 @@ def apply_window_chrome() -> None:
             logger.debug(f"DwmSetWindowAttribute skipped: {e}")
 
 
+def apply_capsule_region(is_capsule: bool) -> None:
+    """Clips the Win32 HWND into a true stadium/capsule shape when minimized, or restores full corners."""
+    if os.name != "nt":
+        return
+    hwnd = get_widget_hwnd()
+    if not hwnd:
+        return
+    try:
+        if is_capsule:
+            rect = wintypes.RECT()
+            if windll.user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
+                w_phys = max(1, rect.right - rect.left)
+                h_phys = max(1, rect.bottom - rect.top)
+                hrgn = windll.gdi32.CreateRoundRectRgn(0, 0, w_phys + 1, h_phys + 1, h_phys, h_phys)
+                if hrgn:
+                    windll.user32.SetWindowRgn(wintypes.HWND(hwnd), wintypes.HRGN(hrgn), True)
+        else:
+            windll.user32.SetWindowRgn(wintypes.HWND(hwnd), None, True)
+    except Exception as e:
+        logger.debug(f"apply_capsule_region skipped: {e}")
+
+
 class WidgetAPI:
     """JS API exposed to the frontend inside pywebview."""
 
@@ -877,8 +899,9 @@ class WidgetAPI:
         self.is_pinned: bool = bool(ui.get("is_pinned", True))
         self.is_compact: bool = bool(ui.get("is_compact", False))
         self.full_height: int = 470
-        self.compact_height: int = 104
+        self.compact_height: int = 44
         self.width: int = 350
+        self.compact_width: int = 236
 
     def get_data(self) -> str:
         """Called by Javascript on initialization and periodic refresh."""
@@ -1049,24 +1072,34 @@ class WidgetAPI:
         return self.is_pinned
 
     def toggle_compact(self) -> bool:
-        """Toggles between full station view and compact single-bar glance view."""
+        """Toggles between full 3x4 station box grid and floating pill/capsule mini-widget."""
         self.is_compact = not self.is_compact
         backend_instance.save_ui_settings({"is_compact": self.is_compact})
-        target_height = self.compact_height if self.is_compact else self.full_height
+        target_w = self.compact_width if self.is_compact else self.width
+        target_h = self.compact_height if self.is_compact else self.full_height
+        is_cap = self.is_compact
+
         hwnd = get_widget_hwnd()
         if hwnd:
-            try:
-                flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
-                threading.Thread(
-                    target=windll.user32.SetWindowPos,
-                    args=(hwnd, 0, 0, 0, self.width, target_height, flags),
-                    daemon=True,
-                ).start()
-            except Exception as e:
-                logger.warning(f"Win32 resize error: {e}")
+            def _resize_and_clip():
+                try:
+                    try:
+                        dpi = windll.user32.GetDpiForWindow(wintypes.HWND(hwnd))
+                        scale = dpi / 96.0 if dpi else 1.0
+                    except Exception:
+                        scale = 1.0
+                    phys_w = int(round(target_w * scale))
+                    phys_h = int(round(target_h * scale))
+                    flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+                    _SetWindowPos(wintypes.HWND(hwnd), 0, 0, 0, phys_w, phys_h, flags)
+                    apply_capsule_region(is_cap)
+                except Exception as ex:
+                    logger.warning(f"Win32 capsule resize error: {ex}")
+
+            threading.Thread(target=_resize_and_clip, daemon=True).start()
         elif _widget_window:
             try:
-                _widget_window.resize(self.width, target_height)
+                _widget_window.resize(target_w, target_h)
             except Exception:
                 pass
         return self.is_compact
@@ -2026,47 +2059,121 @@ WIDGET_HTML = """<!DOCTYPE html>
     cursor: pointer;
   }
 
-  /* Compact Mini-Widget Status Bar (shown when minimized via compact button) */
+  /* Compact Floating Capsule Mini-Widget (Dynamic Island Pill) */
   .mini-status-bar {
     display: none;
     align-items: center;
     justify-content: space-between;
-    padding: 6px 10px;
-    margin: 4px 8px 6px 8px;
-    border-radius: 8px;
-    cursor: pointer;
-    font-size: 0.72rem;
+    width: 100%;
+    height: 100%;
+    padding: 0 8px 0 12px;
+    border-radius: 9999px;
+    cursor: grab;
+    font-size: 0.76rem;
     font-weight: 700;
-    transition: all 0.15s ease;
+    gap: 8px;
+    transition: background 0.2s ease, border-color 0.2s ease;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  }
+
+  .mini-status-bar:active {
+    cursor: grabbing;
+  }
+
+  .capsule-left {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+
+  .capsule-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .mini-ok .capsule-dot { background: #10B981; box-shadow: 0 0 8px #10B981; }
+  .mini-early .capsule-dot { background: #FACC15; box-shadow: 0 0 8px #FACC15; }
+  .mini-late .capsule-dot { background: #F97316; box-shadow: 0 0 8px #F97316; }
+  .mini-missing .capsule-dot { background: #EF4444; box-shadow: 0 0 8px #EF4444; animation: livePulse 1.2s infinite; }
+  .mini-offline .capsule-dot { background: #94A3B8; box-shadow: none; }
+
+  .capsule-label {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    letter-spacing: -0.01em;
+  }
+
+  .capsule-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .capsule-meta {
+    font-family: "SF Mono", Monaco, monospace;
+    font-size: 0.60rem;
+    font-weight: 600;
+    opacity: 0.80;
+  }
+
+  .btn-capsule-expand {
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: rgba(255, 255, 255, 0.10);
+    color: #FFFFFF;
+    font-size: 0.70rem;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: transform 0.15s var(--spring-easing), background 0.15s ease;
+  }
+
+  .btn-capsule-expand:hover {
+    background: rgba(255, 255, 255, 0.22);
+    transform: scale(1.08);
   }
 
   .mini-status-bar.mini-ok {
-    background: linear-gradient(135deg, rgba(16, 185, 129, 0.28), rgba(5, 150, 105, 0.16));
-    border: 1px solid rgba(16, 185, 129, 0.55);
+    background: linear-gradient(135deg, #064E3B, #0F292E);
+    border: 1.5px solid rgba(16, 185, 129, 0.65);
     color: #A7F3D0;
   }
   .mini-status-bar.mini-early {
-    background: linear-gradient(135deg, rgba(234, 179, 8, 0.28), rgba(161, 98, 7, 0.16));
-    border: 1px solid rgba(234, 179, 8, 0.65);
+    background: linear-gradient(135deg, #422006, #1F1A0E);
+    border: 1.5px solid rgba(234, 179, 8, 0.72);
     color: #FEF08A;
   }
   .mini-status-bar.mini-late {
-    background: linear-gradient(135deg, rgba(249, 115, 22, 0.30), rgba(194, 65, 12, 0.16));
-    border: 1px solid rgba(249, 115, 22, 0.70);
+    background: linear-gradient(135deg, #431407, #22140E);
+    border: 1.5px solid rgba(249, 115, 22, 0.75);
     color: #FED7AA;
   }
   .mini-status-bar.mini-missing {
-    background: linear-gradient(135deg, rgba(239, 68, 68, 0.32), rgba(185, 28, 28, 0.18));
-    border: 1px solid rgba(239, 68, 68, 0.75);
+    background: linear-gradient(135deg, #450A0A, #251015);
+    border: 1.5px solid rgba(239, 68, 68, 0.80);
     color: #FECACA;
   }
   .mini-status-bar.mini-offline {
-    background: linear-gradient(135deg, rgba(71, 85, 105, 0.45), rgba(30, 41, 59, 0.35));
-    border: 1px solid rgba(148, 163, 184, 0.45);
+    background: linear-gradient(135deg, #1E293B, #0F172A);
+    border: 1.5px solid rgba(148, 163, 184, 0.50);
     color: #E2E8F0;
   }
 
-  /* Compact Mode Adjustments */
+  /* Compact Capsule Mode Adjustments */
+  body.compact-mode {
+    background: transparent !important;
+  }
+
+  body.compact-mode .widget-header,
+  body.compact-mode .clock-section,
   body.compact-mode #viewMatrix,
   body.compact-mode #viewDrilldown,
   body.compact-mode #viewSettings,
@@ -2081,7 +2188,9 @@ WIDGET_HTML = """<!DOCTYPE html>
 
   body.compact-mode .widget-card {
     height: 100%;
-    border-radius: 10px;
+    border-radius: 9999px !important;
+    border: none !important;
+    background: transparent !important;
   }
 </style>
 </head>
@@ -2116,10 +2225,23 @@ WIDGET_HTML = """<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- Mini-Widget Status Bar (visible when minimized to compact mode) -->
-  <div class="mini-status-bar mini-ok" id="miniStatusBar" onclick="toggleCompact()" title="Click to expand full grid">
-    <span id="miniStatusText">✓ All Good · Syncing...</span>
-    <span style="font-size: 0.62rem; opacity: 0.85;">Expand 🗖</span>
+  <!-- Capsule Mini-Widget (visible when minimized to compact capsule mode) -->
+  <div class="mini-status-bar mini-ok" id="miniStatusBar" onmousedown="startWindowDrag(event)" ondblclick="toggleCompact()" title="Drag to move · Double-click or press ⤢ to expand">
+    <div class="capsule-left">
+      <span class="capsule-dot"></span>
+      <span class="capsule-label" id="miniStatusText">All OK</span>
+    </div>
+    <div class="capsule-right">
+      <span class="capsule-meta" id="capsuleMeta">--</span>
+      <button class="btn-capsule-expand" onclick="event.stopPropagation(); toggleCompact();" title="Expand Full Grid">
+        <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="10 2 14 2 14 6"></polyline>
+          <polyline points="6 14 2 14 2 10"></polyline>
+          <line x1="14" y1="2" x2="9" y2="7"></line>
+          <line x1="2" y1="14" x2="7" y2="9"></line>
+        </svg>
+      </button>
+    </div>
   </div>
 
   <!-- Offline Banner (shown when internet / AMSS is unreachable) -->
@@ -2353,6 +2475,11 @@ WIDGET_HTML = """<!DOCTYPE html>
     if (el) {
       if (isOfflineMode) el.innerText = `Retry ${timeStr}`;
       else el.innerText = isIdleMode ? `Idle ${timeStr}` : `Scan in ${timeStr}`;
+    }
+    const capMeta = document.getElementById('capsuleMeta');
+    if (capMeta) {
+      const shortTime = mins > 0 ? `${mins}m` : `${secs}s`;
+      capMeta.innerText = isOfflineMode ? `↻${shortTime}` : shortTime;
     }
   }
 
@@ -2859,26 +2986,26 @@ WIDGET_HTML = """<!DOCTYPE html>
       }
     }
 
-    // Update Mini-Widget Status Bar (shown when minimized via compact button)
+    // Update Mini-Widget Capsule Bar (shown when minimized)
     const miniBar = document.getElementById('miniStatusBar');
     const miniText = document.getElementById('miniStatusText');
     if (miniBar && miniText) {
       miniBar.classList.remove('mini-ok', 'mini-early', 'mini-late', 'mini-missing', 'mini-offline');
       if (isOffline) {
         miniBar.classList.add('mini-offline');
-        miniText.innerText = `📡 Offline · No Internet`;
+        miniText.innerText = 'Offline';
       } else if (missingStations > 0) {
         miniBar.classList.add('mini-missing');
-        miniText.innerText = `✕ Missing Synop (${missingStations} Stn${missingStations > 1 ? 's' : ''})`;
+        miniText.innerText = `${missingStations} Missing`;
       } else if (lateStations > 0) {
         miniBar.classList.add('mini-late');
-        miniText.innerText = `⏰ Late Synop (${lateStations} Stn${lateStations > 1 ? 's' : ''})`;
+        miniText.innerText = `${lateStations} Late`;
       } else if (earlyStations > 0) {
         miniBar.classList.add('mini-early');
-        miniText.innerText = `⚡ Early Synop (${earlyStations} Stn${earlyStations > 1 ? 's' : ''})`;
+        miniText.innerText = `${earlyStations} Early`;
       } else {
         miniBar.classList.add('mini-ok');
-        miniText.innerText = `✓ All Good (${okStations}/${data.stations.length} OK)`;
+        miniText.innerText = 'All OK';
       }
     }
 
@@ -3208,7 +3335,7 @@ def main():
         primary = webview.screens[0]
         screen_width, screen_height = primary.width, primary.height
 
-    widget_w = api.width
+    widget_w = api.compact_width if ui.get("is_compact") else api.width
     widget_h = api.compact_height if ui.get("is_compact") else api.full_height
 
     saved_x = ui.get("window_x")
@@ -3251,6 +3378,7 @@ def main():
 
     def _on_started():
         apply_window_chrome()
+        apply_capsule_region(api.is_compact)
         api.set_opacity(ui.get("opacity", 88), persist=False)
 
     webview.start(
