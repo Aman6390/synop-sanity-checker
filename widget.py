@@ -899,9 +899,9 @@ class WidgetAPI:
         self.is_pinned: bool = bool(ui.get("is_pinned", True))
         self.is_compact: bool = bool(ui.get("is_compact", False))
         self.full_height: int = 470
-        self.compact_height: int = 44
+        self.compact_height: int = 28
         self.width: int = 350
-        self.compact_width: int = 236
+        self.compact_width: int = 124
 
     def get_data(self) -> str:
         """Called by Javascript on initialization and periodic refresh."""
@@ -2066,12 +2066,12 @@ WIDGET_HTML = """<!DOCTYPE html>
     justify-content: space-between;
     width: 100%;
     height: 100%;
-    padding: 0 8px 0 12px;
+    padding: 0 5px 0 9px;
     border-radius: 9999px;
     cursor: grab;
-    font-size: 0.76rem;
+    font-size: 0.66rem;
     font-weight: 700;
-    gap: 8px;
+    gap: 4px;
     transition: background 0.2s ease, border-color 0.2s ease;
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
   }
@@ -2083,21 +2083,21 @@ WIDGET_HTML = """<!DOCTYPE html>
   .capsule-left {
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 5px;
     min-width: 0;
   }
 
   .capsule-dot {
-    width: 8px;
-    height: 8px;
+    width: 6px;
+    height: 6px;
     border-radius: 50%;
     flex-shrink: 0;
   }
 
-  .mini-ok .capsule-dot { background: #10B981; box-shadow: 0 0 8px #10B981; }
-  .mini-early .capsule-dot { background: #FACC15; box-shadow: 0 0 8px #FACC15; }
-  .mini-late .capsule-dot { background: #F97316; box-shadow: 0 0 8px #F97316; }
-  .mini-missing .capsule-dot { background: #EF4444; box-shadow: 0 0 8px #EF4444; animation: livePulse 1.2s infinite; }
+  .mini-ok .capsule-dot { background: #10B981; box-shadow: 0 0 6px #10B981; }
+  .mini-early .capsule-dot { background: #FACC15; box-shadow: 0 0 6px #FACC15; }
+  .mini-late .capsule-dot { background: #F97316; box-shadow: 0 0 6px #F97316; }
+  .mini-missing .capsule-dot { background: #EF4444; box-shadow: 0 0 6px #EF4444; animation: livePulse 1.2s infinite; }
   .mini-offline .capsule-dot { background: #94A3B8; box-shadow: none; }
 
   .capsule-label {
@@ -2110,25 +2110,24 @@ WIDGET_HTML = """<!DOCTYPE html>
   .capsule-right {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 4px;
     flex-shrink: 0;
   }
 
   .capsule-meta {
     font-family: "SF Mono", Monaco, monospace;
-    font-size: 0.60rem;
+    font-size: 0.52rem;
     font-weight: 600;
-    opacity: 0.80;
+    opacity: 0.78;
   }
 
   .btn-capsule-expand {
-    width: 24px;
-    height: 24px;
+    width: 18px;
+    height: 18px;
     border-radius: 50%;
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    background: rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    background: rgba(255, 255, 255, 0.12);
     color: #FFFFFF;
-    font-size: 0.70rem;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -2234,7 +2233,7 @@ WIDGET_HTML = """<!DOCTYPE html>
     <div class="capsule-right">
       <span class="capsule-meta" id="capsuleMeta">--</span>
       <button class="btn-capsule-expand" onclick="event.stopPropagation(); toggleCompact();" title="Expand Full Grid">
-        <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <svg width="9" height="9" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <polyline points="10 2 14 2 14 6"></polyline>
           <polyline points="6 14 2 14 2 10"></polyline>
           <line x1="14" y1="2" x2="9" y2="7"></line>
