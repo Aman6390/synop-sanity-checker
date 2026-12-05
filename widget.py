@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 import json
 import base64
 import socket
@@ -877,7 +878,7 @@ def apply_window_chrome() -> None:
             logger.debug(f"DwmSetWindowAttribute skipped: {e}")
 
 
-def apply_capsule_region(is_capsule: bool) -> None:
+def apply_capsule_region(is_capsule: bool, width_phys: Optional[int] = None, height_phys: Optional[int] = None) -> None:
     """Clips the Win32 HWND into a true stadium/capsule shape when minimized, or restores full corners."""
     if os.name != "nt":
         return
@@ -886,10 +887,14 @@ def apply_capsule_region(is_capsule: bool) -> None:
         return
     try:
         if is_capsule:
-            rect = wintypes.RECT()
-            if windll.user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
-                w_phys = max(1, rect.right - rect.left)
-                h_phys = max(1, rect.bottom - rect.top)
+            w_phys = width_phys or 0
+            h_phys = height_phys or 0
+            if w_phys <= 0 or h_phys <= 0:
+                rect = wintypes.RECT()
+                if windll.user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
+                    w_phys = max(1, rect.right - rect.left)
+                    h_phys = max(1, rect.bottom - rect.top)
+            if w_phys > 0 and h_phys > 0:
                 hrgn = _CreateRoundRectRgn(0, 0, w_phys + 1, h_phys + 1, h_phys, h_phys)
                 if hrgn:
                     _SetWindowRgn(wintypes.HWND(hwnd), hrgn, True)
@@ -897,6 +902,50 @@ def apply_capsule_region(is_capsule: bool) -> None:
             _SetWindowRgn(wintypes.HWND(hwnd), None, True)
     except Exception as e:
         logger.debug(f"apply_capsule_region skipped: {e}")
+
+
+def apply_window_geometry(target_w: int, target_h: int, is_capsule: bool) -> bool:
+    """Resizes the frameless WinForms window safely past default bounds and applies capsule clipping."""
+    if os.name != "nt":
+        return False
+    if _widget_window:
+        try:
+            import webview.platforms.winforms as wf
+            from System import Action
+            from System.Drawing import Size
+            inst = wf.BrowserView.instances.get(_widget_window.uid)
+            if inst:
+                def _apply_size():
+                    try:
+                        hwnd = int(inst.Handle.ToInt64())
+                        try:
+                            dpi = windll.user32.GetDpiForWindow(wintypes.HWND(hwnd))
+                            scale = dpi / 96.0 if dpi else 1.0
+                        except Exception:
+                            scale = 1.0
+                        phys_w = max(1, int(round(target_w * scale)))
+                        phys_h = max(1, int(round(target_h * scale)))
+                        inst.MinimumSize = Size(1, 1)
+                        inst.Size = Size(phys_w, phys_h)
+                        apply_capsule_region(is_capsule, phys_w, phys_h)
+                    except Exception as ex:
+                        logger.warning(f"WinForms capsule resize error: {ex}")
+
+                inst.BeginInvoke(Action(_apply_size))
+                return True
+        except Exception as e:
+            logger.warning(f"WinForms BeginInvoke resize fallback: {e}")
+
+    hwnd = get_widget_hwnd()
+    if hwnd:
+        try:
+            flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+            _SetWindowPos(wintypes.HWND(hwnd), 0, 0, 0, target_w, target_h, flags)
+            apply_capsule_region(is_capsule, target_w, target_h)
+            return True
+        except Exception as ex:
+            logger.warning(f"Win32 capsule resize error: {ex}")
+    return False
 
 
 class WidgetAPI:
@@ -1085,44 +1134,7 @@ class WidgetAPI:
         backend_instance.save_ui_settings({"is_compact": self.is_compact})
         target_w = self.compact_width if self.is_compact else self.width
         target_h = self.compact_height if self.is_compact else self.full_height
-        is_cap = self.is_compact
-
-        if _widget_window:
-            try:
-                import webview.platforms.winforms as wf
-                from System import Action
-                from System.Drawing import Size
-                inst = wf.BrowserView.instances.get(_widget_window.uid)
-                if inst:
-                    def _apply_size():
-                        try:
-                            hwnd = int(inst.Handle.ToInt64())
-                            try:
-                                dpi = windll.user32.GetDpiForWindow(wintypes.HWND(hwnd))
-                                scale = dpi / 96.0 if dpi else 1.0
-                            except Exception:
-                                scale = 1.0
-                            phys_w = int(round(target_w * scale))
-                            phys_h = int(round(target_h * scale))
-                            inst.MinimumSize = Size(1, 1)
-                            inst.Size = Size(phys_w, phys_h)
-                            apply_capsule_region(is_cap)
-                        except Exception as ex:
-                            logger.warning(f"WinForms capsule resize error: {ex}")
-
-                    inst.BeginInvoke(Action(_apply_size))
-                    return self.is_compact
-            except Exception as e:
-                logger.warning(f"WinForms BeginInvoke resize fallback: {e}")
-
-        hwnd = get_widget_hwnd()
-        if hwnd:
-            try:
-                flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
-                _SetWindowPos(wintypes.HWND(hwnd), 0, 0, 0, target_w, target_h, flags)
-                apply_capsule_region(is_cap)
-            except Exception as ex:
-                logger.warning(f"Win32 capsule resize error: {ex}")
+        apply_window_geometry(target_w, target_h, self.is_compact)
         return self.is_compact
 
     def open_dashboard(self) -> str:
@@ -3395,33 +3407,23 @@ def main():
     _widget_window.events.moved += _save_pos
     _widget_window.events.closing += _save_pos
 
-    def _on_started():
-        apply_window_chrome()
+    def _apply_initial_window_state(*_args):
         target_w = api.compact_width if api.is_compact else api.width
         target_h = api.compact_height if api.is_compact else api.full_height
-        try:
-            import webview.platforms.winforms as wf
-            from System import Action
-            from System.Drawing import Size
-            inst = wf.BrowserView.instances.get(_widget_window.uid)
-            if inst:
-                def _fix_initial_size():
-                    try:
-                        hwnd = int(inst.Handle.ToInt64())
-                        dpi = windll.user32.GetDpiForWindow(wintypes.HWND(hwnd))
-                        scale = dpi / 96.0 if dpi else 1.0
-                        inst.MinimumSize = Size(1, 1)
-                        inst.Size = Size(int(round(target_w * scale)), int(round(target_h * scale)))
-                        apply_capsule_region(api.is_compact)
-                    except Exception:
-                        pass
-                inst.BeginInvoke(Action(_fix_initial_size))
-        except Exception:
-            apply_capsule_region(api.is_compact)
+        for _ in range(40):
+            if get_widget_hwnd():
+                break
+            time.sleep(0.05)
+        apply_window_chrome()
+        apply_window_geometry(target_w, target_h, api.is_compact)
         api.set_opacity(ui.get("opacity", 88), persist=False)
 
+    _widget_window.events.shown += lambda *_args: threading.Thread(
+        target=_apply_initial_window_state, daemon=True
+    ).start()
+
     webview.start(
-        func=_on_started,
+        func=_apply_initial_window_state,
         private_mode=False,
         storage_path=get_app_data_file("webview_storage"),
         debug=False,
