@@ -116,6 +116,8 @@ DEFAULT_UI_SETTINGS = {
     "is_compact": False,
     "window_x": None,
     "window_y": None,
+    "capsule_x": None,
+    "capsule_y": None,
 }
 
 DEFAULT_SYNC_CONFIG = {
@@ -297,28 +299,31 @@ class WidgetBackend:
         self.sync_mgr = TimestampSyncManager()
         self.polling_cfg_path = get_app_data_file("polling_settings.json")
         self.ui_cfg_path = get_app_data_file("ui_settings.json")
+        self._ui_cfg_lock = threading.RLock()
 
     def load_ui_settings(self) -> Dict[str, Any]:
-        cfg = dict(DEFAULT_UI_SETTINGS)
-        if os.path.exists(self.ui_cfg_path):
-            try:
-                with open(self.ui_cfg_path, "r", encoding="utf-8") as f:
-                    cfg.update(json.load(f))
-            except Exception as e:
-                logger.warning(f"Failed loading UI settings: {e}")
-        return cfg
+        with self._ui_cfg_lock:
+            cfg = dict(DEFAULT_UI_SETTINGS)
+            if os.path.exists(self.ui_cfg_path):
+                try:
+                    with open(self.ui_cfg_path, "r", encoding="utf-8") as f:
+                        cfg.update(json.load(f))
+                except Exception as e:
+                    logger.warning(f"Failed loading UI settings: {e}")
+            return cfg
 
     def save_ui_settings(self, updates: Dict[str, Any]) -> Dict[str, Any]:
-        cfg = self.load_ui_settings()
-        for k in DEFAULT_UI_SETTINGS:
-            if k in updates:
-                cfg[k] = updates[k]
-        try:
-            with open(self.ui_cfg_path, "w", encoding="utf-8") as f:
-                json.dump(cfg, f, indent=2)
-        except Exception as e:
-            logger.error(f"Failed saving UI settings: {e}")
-        return cfg
+        with self._ui_cfg_lock:
+            cfg = self.load_ui_settings()
+            for k in DEFAULT_UI_SETTINGS:
+                if k in updates:
+                    cfg[k] = updates[k]
+            try:
+                with open(self.ui_cfg_path, "w", encoding="utf-8") as f:
+                    json.dump(cfg, f, indent=2)
+            except Exception as e:
+                logger.error(f"Failed saving UI settings: {e}")
+            return cfg
 
     def load_polling_settings(self) -> Dict[str, Any]:
         cfg = dict(DEFAULT_POLLING_SETTINGS)
@@ -771,6 +776,7 @@ _SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN, wintypes.BOOL]
 _SetWindowRgn.restype = ctypes.c_int
 
 _widget_window: Optional[webview.Window] = None
+_suppress_pos_save_until: float = 0.0
 
 
 STARTUP_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -904,18 +910,108 @@ def apply_capsule_region(is_capsule: bool, width_phys: Optional[int] = None, hei
         logger.debug(f"apply_capsule_region skipped: {e}")
 
 
-def apply_window_geometry(target_w: int, target_h: int, is_capsule: bool) -> bool:
-    """Resizes the frameless WinForms window safely past default bounds and applies capsule clipping."""
+def get_mode_pos_keys(is_compact: bool) -> tuple[str, str]:
+    """Returns the settings keys storing the window coordinates for compact vs full mode."""
+    return ("capsule_x", "capsule_y") if is_compact else ("window_x", "window_y")
+
+
+def get_current_window_pos() -> Optional[tuple[int, int]]:
+    """Reads the current logical top-left position of the floating window."""
+    if _widget_window:
+        try:
+            x, y = _widget_window.x, _widget_window.y
+            if isinstance(x, (int, float)) and isinstance(y, (int, float)) and x > -30000 and y > -30000:
+                return int(round(x)), int(round(y))
+        except Exception:
+            pass
+    if os.name == "nt":
+        hwnd = get_widget_hwnd()
+        if hwnd:
+            try:
+                rect = wintypes.RECT()
+                if windll.user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
+                    dpi = windll.user32.GetDpiForWindow(wintypes.HWND(hwnd))
+                    scale = dpi / 96.0 if dpi else 1.0
+                    if rect.left > -30000 and rect.top > -30000:
+                        return int(round(rect.left / scale)), int(round(rect.top / scale))
+            except Exception:
+                pass
+    return None
+
+
+def resolve_target_position(ui: Dict[str, Any], is_compact: bool, target_w: int, target_h: int) -> tuple[int, int]:
+    """Resolves and clamps saved (or default) window coordinates for compact vs full mode."""
+    screens = []
+    try:
+        for s in (webview.screens or []):
+            sx = int(getattr(s, "x", 0))
+            sy = int(getattr(s, "y", 0))
+            sw = int(getattr(s, "width", 1920))
+            sh = int(getattr(s, "height", 1080))
+            if sw > 0 and sh > 0:
+                screens.append((sx, sy, sw, sh))
+    except Exception:
+        pass
+    if not screens:
+        screens = [(0, 0, 1920, 1080)]
+
+    xk, yk = get_mode_pos_keys(is_compact)
+    saved_x = ui.get(xk)
+    saved_y = ui.get(yk)
+
+    # One-time seamless migration for users upgrading with is_compact=True and legacy window_x/y only
+    if is_compact and (not isinstance(saved_x, (int, float)) or not isinstance(saved_y, (int, float))):
+        if ui.get("is_compact") and isinstance(ui.get("window_x"), (int, float)) and isinstance(ui.get("window_y"), (int, float)):
+            saved_x = ui.get("window_x")
+            saved_y = ui.get("window_y")
+
+    if isinstance(saved_x, (int, float)) and isinstance(saved_y, (int, float)):
+        raw_x = int(round(saved_x))
+        raw_y = int(round(saved_y))
+        cx = raw_x + target_w / 2.0
+        cy = raw_y + target_h / 2.0
+        best = screens[0]
+        best_dist = float("inf")
+        for sx, sy, sw, sh in screens:
+            nx = max(sx, min(cx, sx + sw))
+            ny = max(sy, min(cy, sy + sh))
+            dist = (cx - nx) ** 2 + (cy - ny) ** 2
+            if dist < best_dist:
+                best_dist = dist
+                best = (sx, sy, sw, sh)
+        sx, sy, sw, sh = best
+        pos_x = max(sx, min(raw_x, sx + max(0, sw - target_w)))
+        pos_y = max(sy, min(raw_y, sy + max(0, sh - target_h)))
+        return int(pos_x), int(pos_y)
+
+    sx, sy, sw, sh = screens[0]
+    default_x = sx + max(20, sw - target_w - 24)
+    default_y = sy + max(20, sh - target_h - 54)
+    return int(default_x), int(default_y)
+
+
+def apply_window_geometry(
+    target_w: int,
+    target_h: int,
+    is_capsule: bool,
+    target_x: Optional[int] = None,
+    target_y: Optional[int] = None,
+) -> bool:
+    """Moves/resizes the frameless WinForms window safely past default bounds and applies capsule clipping."""
+    global _suppress_pos_save_until
     if os.name != "nt":
         return False
+    _suppress_pos_save_until = time.monotonic() + 0.40
     if _widget_window:
         try:
             import webview.platforms.winforms as wf
             from System import Action
-            from System.Drawing import Size
+            from System.Drawing import Point, Size
             inst = wf.BrowserView.instances.get(_widget_window.uid)
             if inst:
                 def _apply_size():
+                    global _suppress_pos_save_until
+                    _suppress_pos_save_until = time.monotonic() + 0.35
                     try:
                         hwnd = int(inst.Handle.ToInt64())
                         try:
@@ -926,6 +1022,10 @@ def apply_window_geometry(target_w: int, target_h: int, is_capsule: bool) -> boo
                         phys_w = max(1, int(round(target_w * scale)))
                         phys_h = max(1, int(round(target_h * scale)))
                         inst.MinimumSize = Size(1, 1)
+                        if target_x is not None and target_y is not None:
+                            phys_x = int(round(target_x * scale))
+                            phys_y = int(round(target_y * scale))
+                            inst.Location = Point(phys_x, phys_y)
                         inst.Size = Size(phys_w, phys_h)
                         apply_capsule_region(is_capsule, phys_w, phys_h)
                     except Exception as ex:
@@ -939,8 +1039,13 @@ def apply_window_geometry(target_w: int, target_h: int, is_capsule: bool) -> boo
     hwnd = get_widget_hwnd()
     if hwnd:
         try:
-            flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
-            _SetWindowPos(wintypes.HWND(hwnd), 0, 0, 0, target_w, target_h, flags)
+            flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+            if target_x is None or target_y is None:
+                flags |= SWP_NOMOVE
+                tx, ty = 0, 0
+            else:
+                tx, ty = int(target_x), int(target_y)
+            _SetWindowPos(wintypes.HWND(hwnd), 0, tx, ty, target_w, target_h, flags)
             apply_capsule_region(is_capsule, target_w, target_h)
             return True
         except Exception as ex:
@@ -1041,6 +1146,8 @@ class WidgetAPI:
 
     def start_drag(self) -> None:
         """Initiates smooth native Win32 dragging from any grab area."""
+        global _suppress_pos_save_until
+        _suppress_pos_save_until = 0.0
         if _widget_window:
             try:
                 import webview.platforms.winforms as wf
@@ -1129,12 +1236,24 @@ class WidgetAPI:
         return self.is_pinned
 
     def toggle_compact(self) -> bool:
-        """Toggles between full 3x4 station box grid and floating pill/capsule mini-widget."""
-        self.is_compact = not self.is_compact
-        backend_instance.save_ui_settings({"is_compact": self.is_compact})
+        """Toggles between full 3x4 station box grid and floating pill/capsule mini-widget, preserving each mode's position."""
+        was_compact = self.is_compact
+        cur_pos = get_current_window_pos()
+        if cur_pos is not None:
+            xk_old, yk_old = get_mode_pos_keys(was_compact)
+            backend_instance.save_ui_settings({xk_old: cur_pos[0], yk_old: cur_pos[1]})
+
+        self.is_compact = not was_compact
+        ui = backend_instance.save_ui_settings({"is_compact": self.is_compact})
         target_w = self.compact_width if self.is_compact else self.width
         target_h = self.compact_height if self.is_compact else self.full_height
-        apply_window_geometry(target_w, target_h, self.is_compact)
+        target_x, target_y = resolve_target_position(ui, self.is_compact, target_w, target_h)
+
+        xk_new, yk_new = get_mode_pos_keys(self.is_compact)
+        if ui.get(xk_new) is None or ui.get(yk_new) is None:
+            backend_instance.save_ui_settings({xk_new: target_x, yk_new: target_y})
+
+        apply_window_geometry(target_w, target_h, self.is_compact, target_x=target_x, target_y=target_y)
         return self.is_compact
 
     def open_dashboard(self) -> str:
@@ -3360,22 +3479,13 @@ def main():
     api = WidgetAPI()
     ui = backend_instance.load_ui_settings()
 
-    screen_width, screen_height = 1920, 1080
-    if webview.screens:
-        primary = webview.screens[0]
-        screen_width, screen_height = primary.width, primary.height
+    widget_w = api.compact_width if api.is_compact else api.width
+    widget_h = api.compact_height if api.is_compact else api.full_height
+    pos_x, pos_y = resolve_target_position(ui, api.is_compact, widget_w, widget_h)
 
-    widget_w = api.compact_width if ui.get("is_compact") else api.width
-    widget_h = api.compact_height if ui.get("is_compact") else api.full_height
-
-    saved_x = ui.get("window_x")
-    saved_y = ui.get("window_y")
-    if isinstance(saved_x, (int, float)) and isinstance(saved_y, (int, float)):
-        pos_x = max(0, min(int(saved_x), max(0, screen_width - 100)))
-        pos_y = max(0, min(int(saved_y), max(0, screen_height - 100)))
-    else:
-        pos_x = max(20, screen_width - widget_w - 24)
-        pos_y = max(20, screen_height - api.full_height - 54)
+    xk_init, yk_init = get_mode_pos_keys(api.is_compact)
+    if ui.get(xk_init) is None or ui.get(yk_init) is None:
+        backend_instance.save_ui_settings({xk_init: pos_x, yk_init: pos_y})
 
     _widget_window = webview.create_window(
         title="IMD SYNOP SLA Widget",
@@ -3395,12 +3505,20 @@ def main():
         background_color="#0F172A",
     )
 
-    def _save_pos(*_args):
+    def _save_pos(*args):
+        if time.monotonic() < _suppress_pos_save_until:
+            return
         try:
-            if _widget_window:
-                x, y = _widget_window.x, _widget_window.y
-                if x is not None and y is not None and x > -30000 and y > -30000:
-                    backend_instance.save_ui_settings({"window_x": int(x), "window_y": int(y)})
+            if len(args) >= 2 and isinstance(args[0], (int, float)) and isinstance(args[1], (int, float)):
+                x, y = int(round(args[0])), int(round(args[1]))
+            else:
+                pos = get_current_window_pos()
+                if pos is None:
+                    return
+                x, y = pos
+            if x > -30000 and y > -30000:
+                xk, yk = get_mode_pos_keys(api.is_compact)
+                backend_instance.save_ui_settings({xk: x, yk: y})
         except Exception:
             pass
 
@@ -3415,7 +3533,7 @@ def main():
                 break
             time.sleep(0.05)
         apply_window_chrome()
-        apply_window_geometry(target_w, target_h, api.is_compact)
+        apply_window_geometry(target_w, target_h, api.is_compact, target_x=pos_x, target_y=pos_y)
         api.set_opacity(ui.get("opacity", 88), persist=False)
 
     _widget_window.events.shown += lambda *_args: threading.Thread(
