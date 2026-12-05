@@ -731,10 +731,14 @@ SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
 SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
+SWP_SHOWWINDOW = 0x0040
 SWP_ASYNCWINDOWPOS = 0x4000
+HWND_TOP = 0
 HWND_TOPMOST = -1
 HWND_NOTOPMOST = -2
 SW_MINIMIZE = 6
+SW_RESTORE = 9
+ERROR_ALREADY_EXISTS = 183
 WM_CLOSE = 0x0010
 WM_NCLBUTTONDOWN = 0x00A1
 HTCAPTION = 2
@@ -777,6 +781,7 @@ _SetWindowRgn.restype = ctypes.c_int
 
 _widget_window: Optional[webview.Window] = None
 _suppress_pos_save_until: float = 0.0
+_instance_mutex: Optional[int] = None
 
 
 STARTUP_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -1053,6 +1058,81 @@ def apply_window_geometry(
     return False
 
 
+def apply_topmost_state(topmost: bool, ensure_visible: bool = False) -> None:
+    """Applies always-on-top z-order (and optionally un-minimizes/shows) on the floating window."""
+    if os.name != "nt":
+        return
+    if _widget_window:
+        try:
+            import webview.platforms.winforms as wf
+            from System import Action
+            import System.Windows.Forms as WinForms
+            inst = wf.BrowserView.instances.get(_widget_window.uid)
+            if inst:
+                def _apply_topmost():
+                    try:
+                        if ensure_visible:
+                            if inst.WindowState == WinForms.FormWindowState.Minimized:
+                                inst.WindowState = WinForms.FormWindowState.Normal
+                            if not inst.Visible:
+                                inst.Show()
+                        inst.TopMost = bool(topmost)
+                        if topmost:
+                            inst.BringToFront()
+                    except Exception as ex:
+                        logger.debug(f"WinForms TopMost update skipped: {ex}")
+                inst.BeginInvoke(Action(_apply_topmost))
+        except Exception as e:
+            logger.warning(f"WinForms BeginInvoke TopMost error: {e}")
+
+    hwnd = get_widget_hwnd()
+    if hwnd:
+        try:
+            target = HWND_TOPMOST if topmost else HWND_NOTOPMOST
+            flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+            if ensure_visible:
+                flags |= SWP_SHOWWINDOW
+            threading.Thread(
+                target=_SetWindowPos,
+                args=(wintypes.HWND(hwnd), target, 0, 0, 0, 0, flags),
+                daemon=True,
+            ).start()
+        except Exception as e:
+            logger.warning(f"Win32 SetWindowPos error: {e}")
+
+
+def focus_existing_instance(ui: Dict[str, Any]) -> bool:
+    """Prevents duplicate WebView2 lock launches and surfaces any already-running instance."""
+    global _instance_mutex
+    if os.name != "nt":
+        return False
+    try:
+        windll.kernel32.SetLastError(0)
+        handle = windll.kernel32.CreateMutexW(None, False, "Local\\IMDSynopSLAWidgetSingleInstance")
+        last_err = windll.kernel32.GetLastError()
+        _instance_mutex = handle
+        if last_err == ERROR_ALREADY_EXISTS:
+            hwnd = windll.user32.FindWindowW(None, "IMD SYNOP SLA Widget")
+            if hwnd:
+                windll.user32.ShowWindow(wintypes.HWND(hwnd), SW_RESTORE)
+                want_top = bool(ui.get("is_compact") or ui.get("is_pinned", True))
+                target = HWND_TOPMOST if want_top else HWND_TOP
+                _SetWindowPos(
+                    wintypes.HWND(hwnd),
+                    target,
+                    0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                )
+                windll.user32.SetForegroundWindow(wintypes.HWND(hwnd))
+                return True
+            if handle:
+                windll.kernel32.CloseHandle(handle)
+                _instance_mutex = None
+    except Exception as e:
+        logger.debug(f"Single-instance mutex check skipped: {e}")
+    return False
+
+
 class WidgetAPI:
     """JS API exposed to the frontend inside pywebview."""
 
@@ -1208,31 +1288,7 @@ class WidgetAPI:
         self.is_pinned = not self.is_pinned
         pinned = self.is_pinned
         backend_instance.save_ui_settings({"is_pinned": pinned})
-
-        # 1. Update WinForms Form.TopMost asynchronously on the WinForms UI thread (no deadlock)
-        if _widget_window:
-            try:
-                import webview.platforms.winforms as wf
-                from System import Action
-                inst = wf.BrowserView.instances.get(_widget_window.uid)
-                if inst:
-                    inst.BeginInvoke(Action(lambda: setattr(inst, "TopMost", pinned)))
-            except Exception as e:
-                logger.warning(f"WinForms BeginInvoke TopMost error: {e}")
-
-        # 2. Also apply 64-bit safe Win32 SetWindowPos asynchronously
-        hwnd = get_widget_hwnd()
-        if hwnd:
-            try:
-                target = HWND_TOPMOST if pinned else HWND_NOTOPMOST
-                flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
-                threading.Thread(
-                    target=_SetWindowPos,
-                    args=(hwnd, target, 0, 0, 0, 0, flags),
-                    daemon=True,
-                ).start()
-            except Exception as e:
-                logger.warning(f"Win32 SetWindowPos error: {e}")
+        apply_topmost_state(bool(self.is_compact or pinned))
         return self.is_pinned
 
     def toggle_compact(self) -> bool:
@@ -1254,6 +1310,7 @@ class WidgetAPI:
             backend_instance.save_ui_settings({xk_new: target_x, yk_new: target_y})
 
         apply_window_geometry(target_w, target_h, self.is_compact, target_x=target_x, target_y=target_y)
+        apply_topmost_state(bool(self.is_compact or self.is_pinned), ensure_visible=True)
         return self.is_compact
 
     def open_dashboard(self) -> str:
@@ -3476,8 +3533,11 @@ WIDGET_HTML = """<!DOCTYPE html>
 
 def main():
     global _widget_window
-    api = WidgetAPI()
     ui = backend_instance.load_ui_settings()
+    if focus_existing_instance(ui):
+        return
+
+    api = WidgetAPI()
 
     widget_w = api.compact_width if api.is_compact else api.width
     widget_h = api.compact_height if api.is_compact else api.full_height
@@ -3500,7 +3560,7 @@ def main():
         frameless=True,
         easy_drag=False,
         shadow=False,
-        on_top=bool(ui.get("is_pinned", True)),
+        on_top=bool(api.is_compact or api.is_pinned),
         transparent=False,
         background_color="#0F172A",
     )
@@ -3534,6 +3594,7 @@ def main():
             time.sleep(0.05)
         apply_window_chrome()
         apply_window_geometry(target_w, target_h, api.is_compact, target_x=pos_x, target_y=pos_y)
+        apply_topmost_state(bool(api.is_compact or api.is_pinned), ensure_visible=True)
         api.set_opacity(ui.get("opacity", 88), persist=False)
 
     _widget_window.events.shown += lambda *_args: threading.Thread(
