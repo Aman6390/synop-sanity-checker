@@ -761,6 +761,14 @@ _PostMessageW = windll.user32.PostMessageW
 _PostMessageW.argtypes = [wintypes.HWND, ctypes.c_uint, wintypes.WPARAM, wintypes.LPARAM]
 _PostMessageW.restype = wintypes.BOOL
 
+_CreateRoundRectRgn = windll.gdi32.CreateRoundRectRgn
+_CreateRoundRectRgn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+_CreateRoundRectRgn.restype = wintypes.HRGN
+
+_SetWindowRgn = windll.user32.SetWindowRgn
+_SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN, wintypes.BOOL]
+_SetWindowRgn.restype = ctypes.c_int
+
 _widget_window: Optional[webview.Window] = None
 
 
@@ -882,11 +890,11 @@ def apply_capsule_region(is_capsule: bool) -> None:
             if windll.user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
                 w_phys = max(1, rect.right - rect.left)
                 h_phys = max(1, rect.bottom - rect.top)
-                hrgn = windll.gdi32.CreateRoundRectRgn(0, 0, w_phys + 1, h_phys + 1, h_phys, h_phys)
+                hrgn = _CreateRoundRectRgn(0, 0, w_phys + 1, h_phys + 1, h_phys, h_phys)
                 if hrgn:
-                    windll.user32.SetWindowRgn(wintypes.HWND(hwnd), wintypes.HRGN(hrgn), True)
+                    _SetWindowRgn(wintypes.HWND(hwnd), hrgn, True)
         else:
-            windll.user32.SetWindowRgn(wintypes.HWND(hwnd), None, True)
+            _SetWindowRgn(wintypes.HWND(hwnd), None, True)
     except Exception as e:
         logger.debug(f"apply_capsule_region skipped: {e}")
 
@@ -899,9 +907,9 @@ class WidgetAPI:
         self.is_pinned: bool = bool(ui.get("is_pinned", True))
         self.is_compact: bool = bool(ui.get("is_compact", False))
         self.full_height: int = 470
-        self.compact_height: int = 28
+        self.compact_height: int = 34
         self.width: int = 350
-        self.compact_width: int = 124
+        self.compact_width: int = 122
 
     def get_data(self) -> str:
         """Called by Javascript on initialization and periodic refresh."""
@@ -1079,29 +1087,42 @@ class WidgetAPI:
         target_h = self.compact_height if self.is_compact else self.full_height
         is_cap = self.is_compact
 
+        if _widget_window:
+            try:
+                import webview.platforms.winforms as wf
+                from System import Action
+                from System.Drawing import Size
+                inst = wf.BrowserView.instances.get(_widget_window.uid)
+                if inst:
+                    def _apply_size():
+                        try:
+                            hwnd = int(inst.Handle.ToInt64())
+                            try:
+                                dpi = windll.user32.GetDpiForWindow(wintypes.HWND(hwnd))
+                                scale = dpi / 96.0 if dpi else 1.0
+                            except Exception:
+                                scale = 1.0
+                            phys_w = int(round(target_w * scale))
+                            phys_h = int(round(target_h * scale))
+                            inst.MinimumSize = Size(1, 1)
+                            inst.Size = Size(phys_w, phys_h)
+                            apply_capsule_region(is_cap)
+                        except Exception as ex:
+                            logger.warning(f"WinForms capsule resize error: {ex}")
+
+                    inst.BeginInvoke(Action(_apply_size))
+                    return self.is_compact
+            except Exception as e:
+                logger.warning(f"WinForms BeginInvoke resize fallback: {e}")
+
         hwnd = get_widget_hwnd()
         if hwnd:
-            def _resize_and_clip():
-                try:
-                    try:
-                        dpi = windll.user32.GetDpiForWindow(wintypes.HWND(hwnd))
-                        scale = dpi / 96.0 if dpi else 1.0
-                    except Exception:
-                        scale = 1.0
-                    phys_w = int(round(target_w * scale))
-                    phys_h = int(round(target_h * scale))
-                    flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
-                    _SetWindowPos(wintypes.HWND(hwnd), 0, 0, 0, phys_w, phys_h, flags)
-                    apply_capsule_region(is_cap)
-                except Exception as ex:
-                    logger.warning(f"Win32 capsule resize error: {ex}")
-
-            threading.Thread(target=_resize_and_clip, daemon=True).start()
-        elif _widget_window:
             try:
-                _widget_window.resize(target_w, target_h)
-            except Exception:
-                pass
+                flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+                _SetWindowPos(wintypes.HWND(hwnd), 0, 0, 0, target_w, target_h, flags)
+                apply_capsule_region(is_cap)
+            except Exception as ex:
+                logger.warning(f"Win32 capsule resize error: {ex}")
         return self.is_compact
 
     def open_dashboard(self) -> str:
@@ -2059,19 +2080,19 @@ WIDGET_HTML = """<!DOCTYPE html>
     cursor: pointer;
   }
 
-  /* Compact Floating Capsule Mini-Widget (Dynamic Island Pill) */
+  /* Compact Floating Capsule Mini-Widget (Matches Desktop Speed Meter Pill Size) */
   .mini-status-bar {
     display: none;
     align-items: center;
     justify-content: space-between;
     width: 100%;
     height: 100%;
-    padding: 0 5px 0 9px;
+    padding: 0 6px 0 10px;
     border-radius: 9999px;
     cursor: grab;
-    font-size: 0.66rem;
+    font-size: 0.78rem;
     font-weight: 700;
-    gap: 4px;
+    gap: 5px;
     transition: background 0.2s ease, border-color 0.2s ease;
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
   }
@@ -2083,13 +2104,13 @@ WIDGET_HTML = """<!DOCTYPE html>
   .capsule-left {
     display: flex;
     align-items: center;
-    gap: 5px;
+    gap: 6px;
     min-width: 0;
   }
 
   .capsule-dot {
-    width: 6px;
-    height: 6px;
+    width: 7px;
+    height: 7px;
     border-radius: 50%;
     flex-shrink: 0;
   }
@@ -2105,6 +2126,7 @@ WIDGET_HTML = """<!DOCTYPE html>
     overflow: hidden;
     text-overflow: ellipsis;
     letter-spacing: -0.01em;
+    line-height: 1.1;
   }
 
   .capsule-right {
@@ -2115,15 +2137,12 @@ WIDGET_HTML = """<!DOCTYPE html>
   }
 
   .capsule-meta {
-    font-family: "SF Mono", Monaco, monospace;
-    font-size: 0.52rem;
-    font-weight: 600;
-    opacity: 0.78;
+    display: none;
   }
 
   .btn-capsule-expand {
-    width: 18px;
-    height: 18px;
+    width: 20px;
+    height: 20px;
     border-radius: 50%;
     border: 1px solid rgba(255, 255, 255, 0.18);
     background: rgba(255, 255, 255, 0.12);
@@ -3352,12 +3371,13 @@ def main():
         js_api=api,
         width=widget_w,
         height=widget_h,
+        min_size=(60, 24),
         x=pos_x,
         y=pos_y,
-        resizable=True,
+        resizable=False,
         frameless=True,
         easy_drag=False,
-        shadow=True,
+        shadow=False,
         on_top=bool(ui.get("is_pinned", True)),
         transparent=False,
         background_color="#0F172A",
