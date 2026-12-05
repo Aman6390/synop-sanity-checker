@@ -3397,7 +3397,27 @@ def main():
 
     def _on_started():
         apply_window_chrome()
-        apply_capsule_region(api.is_compact)
+        target_w = api.compact_width if api.is_compact else api.width
+        target_h = api.compact_height if api.is_compact else api.full_height
+        try:
+            import webview.platforms.winforms as wf
+            from System import Action
+            from System.Drawing import Size
+            inst = wf.BrowserView.instances.get(_widget_window.uid)
+            if inst:
+                def _fix_initial_size():
+                    try:
+                        hwnd = int(inst.Handle.ToInt64())
+                        dpi = windll.user32.GetDpiForWindow(wintypes.HWND(hwnd))
+                        scale = dpi / 96.0 if dpi else 1.0
+                        inst.MinimumSize = Size(1, 1)
+                        inst.Size = Size(int(round(target_w * scale)), int(round(target_h * scale)))
+                        apply_capsule_region(api.is_compact)
+                    except Exception:
+                        pass
+                inst.BeginInvoke(Action(_fix_initial_size))
+        except Exception:
+            apply_capsule_region(api.is_compact)
         api.set_opacity(ui.get("opacity", 88), persist=False)
 
     webview.start(
