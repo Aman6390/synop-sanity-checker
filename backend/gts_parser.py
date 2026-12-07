@@ -39,6 +39,8 @@ class GTSParser:
         Parses full GTS bulletin stream by splitting on WMO 'NNNN' delimiters.
         Enforces intra-bulletin deduplication (max 1 report per station between NNNN).
         """
+        # Strip zero-width spaces / BOM artifacts before parsing WMO headers
+        raw_text = re.sub(r'[\u200b-\u200f\ufeff]', '', raw_text or '')
         # Split stream by NNNN
         raw_blocks = re.split(r'NNNN', raw_text)
         

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import sys
+import math
 import time
 import json
 import base64
@@ -372,6 +373,7 @@ class WidgetBackend:
                 candidates.append((obs_dt, w_start, w_end, f"{h:02d}00", f"{h:02d}Z"))
 
         in_expectation = False
+        active_obs_dt: Optional[datetime] = None
         active_cycle_str = ""
         active_hour_key = ""
         mins_left = 0
@@ -379,14 +381,29 @@ class WidgetBackend:
         for obs_dt, w_start, w_end, h_key, h_lbl in candidates:
             if w_start <= now_utc <= w_end:
                 in_expectation = True
+                active_obs_dt = obs_dt
                 active_cycle_str = h_lbl
                 active_hour_key = h_key
                 mins_left = max(0, int((w_end - now_utc).total_seconds() / 60))
                 break
 
-        # Check if all stations requiring the active hour have already reported
+        # Next future expectation window (used to cap idle sleep so we wake up on time!)
+        future_windows = [c for c in candidates if c[1] > now_utc]
+        if future_windows:
+            _, next_start, _, _, next_label = min(future_windows, key=lambda x: x[1])
+            secs_to_next_start = max(1, int(math.ceil((next_start - now_utc).total_seconds())))
+            capped_idle_secs = min(idle_secs, secs_to_next_start)
+            next_start_iso = next_start.isoformat()
+            next_start_epoch = int(next_start.timestamp())
+        else:
+            next_label = "00Z"
+            capped_idle_secs = idle_secs
+            next_start_iso = ""
+            next_start_epoch = 0
+
+        # Check if all stations requiring the active hour have already reported for this cycle date
         all_complete = False
-        if in_expectation and evaluated_stations:
+        if in_expectation and evaluated_stations and active_obs_dt is not None and active_obs_dt.date() == now_utc.date():
             required_for_cycle = []
             for st in evaluated_stations:
                 slot = next((sl for sl in st.get("slots", []) if sl.get("hour") == active_hour_key), None)
@@ -403,6 +420,8 @@ class WidgetBackend:
                 "all_complete": all_complete,
                 "cycle": active_cycle_str or "Fixed",
                 "target_poll_seconds": fixed_secs,
+                "next_window_start_iso": next_start_iso,
+                "next_window_start_epoch": next_start_epoch,
                 "status_text": f"Fixed Poll ({fixed_secs}s)" + (f" · {active_cycle_str}" if in_expectation else ""),
             }
 
@@ -414,7 +433,9 @@ class WidgetBackend:
                     "is_expectation_window": False,
                     "all_complete": True,
                     "cycle": active_cycle_str,
-                    "target_poll_seconds": idle_secs,
+                    "target_poll_seconds": capped_idle_secs,
+                    "next_window_start_iso": next_start_iso,
+                    "next_window_start_epoch": next_start_epoch,
                     "status_text": f"{active_cycle_str} Complete · Idle",
                 }
             return {
@@ -424,18 +445,20 @@ class WidgetBackend:
                 "all_complete": False,
                 "cycle": active_cycle_str,
                 "target_poll_seconds": active_secs,
+                "next_window_start_iso": next_start_iso,
+                "next_window_start_epoch": next_start_epoch,
                 "status_text": f"Expecting {active_cycle_str} ({mins_left}m left)",
             }
 
-        future_windows = [c for c in candidates if c[1] > now_utc]
-        next_label = min(future_windows, key=lambda x: x[1])[4] if future_windows else "00Z"
         return {
             "mode": "dynamic",
             "is_active": False,
             "is_expectation_window": False,
             "all_complete": False,
             "cycle": next_label,
-            "target_poll_seconds": idle_secs,
+            "target_poll_seconds": capped_idle_secs,
+            "next_window_start_iso": next_start_iso,
+            "next_window_start_epoch": next_start_epoch,
             "status_text": f"Idle · Next {next_label}",
         }
 
@@ -2667,6 +2690,8 @@ WIDGET_HTML = """<!DOCTYPE html>
   let scanRemainingSecs = 900;
   let hasHydratedTimer = false;
   let isIdleMode = false;
+  let isExpectationWindow = false;
+  let nextWindowStartMs = 0;
   let isOfflineMode = false;
   let scanTimerInterval = null;
   let lastData = null;
@@ -2705,12 +2730,18 @@ WIDGET_HTML = """<!DOCTYPE html>
     const istSecs = String(istTime.getUTCSeconds()).padStart(2, '0');
     document.getElementById('clockIst').innerText = `${istHours}:${istMins}:${istSecs} IST`;
 
-    // Scan countdown
+    // Scan countdown (also wake up immediately if wall clock reaches next active window)
     if (hasHydratedTimer) {
-      scanRemainingSecs--;
-      if (scanRemainingSecs <= 0) {
+      if (currentPollingMode === 'dynamic' && !isExpectationWindow && nextWindowStartMs > 0 && Date.now() >= nextWindowStartMs) {
+        nextWindowStartMs = 0;
         scanRemainingSecs = currentScanSecs;
         loadData();
+      } else {
+        scanRemainingSecs--;
+        if (scanRemainingSecs <= 0) {
+          scanRemainingSecs = currentScanSecs;
+          loadData();
+        }
       }
       renderCountdownText();
     }
@@ -2904,12 +2935,12 @@ WIDGET_HTML = """<!DOCTYPE html>
     const ws = data.window_status || {};
     const targetSecs = ws.target_poll_seconds || 60;
     isOfflineMode = Boolean(data.is_offline);
-    isIdleMode = (!isOfflineMode && currentPollingMode === 'dynamic' && !ws.is_expectation_window);
-    if (!hasHydratedTimer || currentScanSecs !== targetSecs) {
-      currentScanSecs = targetSecs;
-      scanRemainingSecs = targetSecs;
-      hasHydratedTimer = true;
-    }
+    isExpectationWindow = Boolean(ws.is_expectation_window);
+    isIdleMode = (!isOfflineMode && currentPollingMode === 'dynamic' && !isExpectationWindow);
+    nextWindowStartMs = (ws.next_window_start_epoch || 0) * 1000;
+    currentScanSecs = targetSecs;
+    scanRemainingSecs = targetSecs;
+    hasHydratedTimer = true;
     renderCountdownText();
 
     const timingTag = document.getElementById('timingVal');

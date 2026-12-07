@@ -1,3 +1,4 @@
+import math
 import re
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Any, Optional
@@ -54,12 +55,15 @@ def get_synoptic_window_status(now_utc: Optional[datetime] = None) -> Dict[str, 
     future_windows = [c for c in candidates if c[1] > now_utc]
     if future_windows:
         obs_dt, next_start, _, next_cycle = min(future_windows, key=lambda x: x[1])
+        secs_until = max(1, int(math.ceil((next_start - now_utc).total_seconds())))
         mins_until = max(0, int((next_start - now_utc).total_seconds() / 60))
         start_str = next_start.strftime("%H:%M UTC")
         return {
             "is_active": False,
             "cycle": next_cycle,
-            "target_poll_seconds": 1800,
+            "target_poll_seconds": min(1800, secs_until),
+            "next_window_start_iso": next_start.isoformat(),
+            "next_window_start_epoch": int(next_start.timestamp()),
             "status_text": f"Idle Window (Next: {next_cycle})",
             "description": f"Polling relaxed (30m). Next 1m active window in {mins_until}m ({start_str})",
             "minutes_until_next": mins_until
@@ -103,7 +107,7 @@ class SLAEngine:
 
         required_hours = set(station_config.get("required_hours", SYNOPTIC_HOURS))
 
-        # Group received synops by observation_hour
+        # Group received synops by (observation_day, observation_hour) and hour fallback
         synops_by_hour: Dict[str, List[Dict[str, Any]]] = {}
         for s in received_synops:
             h = s.get("observation_hour", "0000")
@@ -146,12 +150,19 @@ class SLAEngine:
                 counts["not_scheduled"] += 1
                 continue
 
-            reports = synops_by_hour.get(hour, [])
-            trans_count = len(reports)
-
             # Slot time on current day
             hour_int = int(hour[:2])
             slot_time = current_utc.replace(hour=hour_int, minute=0, second=0, microsecond=0)
+            expected_day = f"{slot_time.day:02d}"
+
+            all_hour_reports = synops_by_hour.get(hour, [])
+            reports = [
+                r for r in all_hour_reports
+                if not r.get("observation_day")
+                or not str(r.get("observation_day")).isdigit()
+                or str(r.get("observation_day")).zfill(2) == expected_day
+            ]
+            trans_count = len(reports)
 
             if trans_count > 0:
                 # -------------------------------------------------------------
