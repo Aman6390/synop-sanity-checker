@@ -1700,15 +1700,16 @@ WIDGET_HTML = """<!DOCTYPE html>
   .legend-pills {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
   }
 
   .legend-item {
     display: flex;
     align-items: center;
     gap: 3px;
-    font-size: 0.57rem;
+    font-size: 0.56rem;
     color: #CBD5E1;
+    white-space: nowrap;
   }
 
   .legend-dot {
@@ -1719,6 +1720,7 @@ WIDGET_HTML = """<!DOCTYPE html>
   }
 
   .dot-ok { background: #10B981; box-shadow: 0 0 5px rgba(16, 185, 129, 0.6); }
+  .dot-wait { background: #38BDF8; box-shadow: 0 0 5px rgba(56, 189, 248, 0.7); animation: waitDotPulse 1.5s ease-in-out infinite; }
   .dot-early { background: #EAB308; box-shadow: 0 0 5px rgba(234, 179, 8, 0.6); }
   .dot-late { background: #F97316; box-shadow: 0 0 5px rgba(249, 115, 22, 0.6); }
   .dot-missing { background: #EF4444; box-shadow: 0 0 5px rgba(239, 68, 68, 0.6); }
@@ -1763,6 +1765,42 @@ WIDGET_HTML = """<!DOCTYPE html>
 
   .station-box:active {
     transform: scale(0.98);
+  }
+
+  @keyframes waitBorderGlow {
+    0%, 100% { border-color: rgba(56, 189, 248, 0.42); }
+    50% { border-color: rgba(56, 189, 248, 0.92); }
+  }
+
+  @keyframes waitSweep {
+    0% { transform: translateX(-140%); }
+    55%, 100% { transform: translateX(220%); }
+  }
+
+  @keyframes waitDotPulse {
+    0%, 100% { transform: scale(1); opacity: 0.55; }
+    50% { transform: scale(1.25); opacity: 1; }
+  }
+
+  /* Sky Cyan: Due & Waiting within 15m Grace Window */
+  .station-box.box-wait {
+    background: linear-gradient(145deg, rgba(14, 165, 233, 0.22), rgba(15, 23, 42, 0.65));
+    border: 1px solid rgba(56, 189, 248, 0.62);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 2px 10px rgba(14, 165, 233, 0.18);
+    animation: waitBorderGlow 2.4s ease-in-out infinite;
+  }
+  .station-box.box-wait::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    width: 55%;
+    background: linear-gradient(90deg, transparent, rgba(125, 211, 252, 0.16), transparent);
+    animation: waitSweep 3.2s ease-in-out infinite;
+    pointer-events: none;
+  }
+  .station-box.box-wait:hover {
+    border-color: rgba(125, 211, 252, 0.95);
+    box-shadow: 0 4px 14px rgba(56, 189, 248, 0.32);
   }
 
   /* Green: Everything OK */
@@ -1844,6 +1882,20 @@ WIDGET_HTML = """<!DOCTYPE html>
   }
 
   .tag-ok { background: rgba(16, 185, 129, 0.35); color: #A7F3D0; }
+  .tag-wait {
+    background: rgba(56, 189, 248, 0.25);
+    color: #BAE6FD;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+  .tag-wait-dot {
+    width: 4px;
+    height: 4px;
+    border-radius: 50%;
+    background: #7DD3FC;
+    animation: waitDotPulse 1.5s ease-in-out infinite;
+  }
   .tag-early { background: rgba(234, 179, 8, 0.35); color: #FEF08A; }
   .tag-late { background: rgba(249, 115, 22, 0.38); color: #FED7AA; }
   .tag-missing { background: rgba(239, 68, 68, 0.40); color: #FECACA; }
@@ -1880,6 +1932,7 @@ WIDGET_HTML = """<!DOCTYPE html>
   }
 
   .ms-on-time { background: #34D399; }
+  .ms-pending { background: #38BDF8; animation: waitDotPulse 1.5s ease-in-out infinite; }
   .ms-early { background: #FACC15; }
   .ms-late { background: #FB923C; }
   .ms-missing { background: #F87171; }
@@ -2060,6 +2113,7 @@ WIDGET_HTML = """<!DOCTYPE html>
   }
 
   .badge-on-time { background: rgba(16, 185, 129, 0.18); color: #34D399; border: 1px solid rgba(16, 185, 129, 0.35); }
+  .badge-wait { background: rgba(56, 189, 248, 0.20); color: #7DD3FC; border: 1px solid rgba(56, 189, 248, 0.45); }
   .badge-early { background: rgba(234, 179, 8, 0.20); color: #FACC15; border: 1px solid rgba(234, 179, 8, 0.45); }
   .badge-late { background: rgba(249, 115, 22, 0.20); color: #FB923C; border: 1px solid rgba(249, 115, 22, 0.45); }
   .badge-missing { background: rgba(239, 68, 68, 0.22); color: #F87171; border: 1px solid rgba(239, 68, 68, 0.45); }
@@ -2090,10 +2144,16 @@ WIDGET_HTML = """<!DOCTYPE html>
   }
 
   .feed-card.card-ok { border-left: 3px solid #10B981; }
+  .feed-card.card-wait { border-left: 3px solid #38BDF8; }
+  .feed-card.card-wait .feed-hour-chip { background: #0284C7; }
   .feed-card.card-early { border-left: 3px solid #EAB308; }
+  .feed-card.card-early .feed-hour-chip { background: #CA8A04; }
   .feed-card.card-late { border-left: 3px solid #F97316; }
+  .feed-card.card-late .feed-hour-chip { background: #EA580C; }
   .feed-card.card-missing { border-left: 3px solid #EF4444; }
+  .feed-card.card-missing .feed-hour-chip { background: #DC2626; }
   .feed-card.card-awaiting { border-left: 3px solid #64748B; }
+  .feed-card.card-awaiting .feed-hour-chip { background: #475569; }
 
   .feed-meta-row {
     display: flex;
@@ -2327,6 +2387,7 @@ WIDGET_HTML = """<!DOCTYPE html>
   }
 
   .mini-ok .capsule-dot { background: #10B981; box-shadow: 0 0 6px #10B981; }
+  .mini-wait .capsule-dot { background: #38BDF8; box-shadow: 0 0 6px #38BDF8; animation: waitDotPulse 1.5s ease-in-out infinite; }
   .mini-early .capsule-dot { background: #FACC15; box-shadow: 0 0 6px #FACC15; }
   .mini-late .capsule-dot { background: #F97316; box-shadow: 0 0 6px #F97316; }
   .mini-missing .capsule-dot { background: #EF4444; box-shadow: 0 0 6px #EF4444; animation: livePulse 1.2s infinite; }
@@ -2375,6 +2436,12 @@ WIDGET_HTML = """<!DOCTYPE html>
     border: 1.5px solid rgba(16, 185, 129, 0.65);
     color: #A7F3D0;
   }
+  .mini-status-bar.mini-wait {
+    background: linear-gradient(135deg, #0C4A6E, #0F172A);
+    border: 1.5px solid rgba(56, 189, 248, 0.72);
+    color: #BAE6FD;
+    animation: waitBorderGlow 2.4s ease-in-out infinite;
+  }
   .mini-status-bar.mini-early {
     background: linear-gradient(135deg, #422006, #1F1A0E);
     border: 1.5px solid rgba(234, 179, 8, 0.72);
@@ -2394,6 +2461,18 @@ WIDGET_HTML = """<!DOCTYPE html>
     background: linear-gradient(135deg, #1E293B, #0F172A);
     border: 1.5px solid rgba(148, 163, 184, 0.50);
     color: #E2E8F0;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .station-box.box-wait,
+    .station-box.box-wait::after,
+    .tag-wait-dot,
+    .ms-pending,
+    .dot-wait,
+    .mini-status-bar.mini-wait,
+    .mini-wait .capsule-dot {
+      animation: none !important;
+    }
   }
 
   /* Compact Capsule Mode Adjustments */
@@ -3143,18 +3222,19 @@ WIDGET_HTML = """<!DOCTYPE html>
       return;
     }
 
-    let okStations = 0, earlyStations = 0, lateStations = 0, missingStations = 0;
+    let okStations = 0, earlyStations = 0, pendingStations = 0, lateStations = 0, missingStations = 0;
     let boxesHtml = '';
 
     data.stations.forEach(st => {
       const slots = st.slots || [];
-      let onTimeCount = 0, earlyCount = 0, lateCount = 0, missingCount = 0, expectedCount = 0;
+      let onTimeCount = 0, earlyCount = 0, pendingCount = 0, lateCount = 0, missingCount = 0, expectedCount = 0;
       let dotsHtml = '';
 
       slots.forEach(slot => {
         let dotCls = 'ms-awaiting';
         if (slot.status === 'ON_TIME') { onTimeCount++; expectedCount++; dotCls = 'ms-on-time'; }
         else if (slot.status === 'EARLY') { earlyCount++; expectedCount++; dotCls = 'ms-early'; }
+        else if (slot.status === 'PENDING_GRACE') { pendingCount++; expectedCount++; dotCls = isOffline ? 'ms-awaiting' : 'ms-pending'; }
         else if (slot.status === 'LATE' || slot.status === 'VERY_LATE' || slot.status === 'LATE_OVERDUE') { lateCount++; expectedCount++; dotCls = 'ms-late'; }
         else if (slot.status === 'MISSING') { missingCount++; expectedCount++; dotCls = 'ms-missing'; }
         else if (slot.status === 'NOT_SCHEDULED') { dotCls = 'ms-not-scheduled'; }
@@ -3180,6 +3260,11 @@ WIDGET_HTML = """<!DOCTYPE html>
         tagCls = 'tag-late';
         tagText = `${lateCount} LATE`;
         lateStations++;
+      } else if (pendingCount > 0 && !isOffline) {
+        boxCls = 'box-wait';
+        tagCls = 'tag-wait';
+        tagText = '<span class="tag-wait-dot"></span>WAIT';
+        pendingStations++;
       } else if (earlyCount > 0) {
         boxCls = 'box-early';
         tagCls = 'tag-early';
@@ -3214,9 +3299,13 @@ WIDGET_HTML = """<!DOCTYPE html>
       if (isOffline && data.stations.every(s => s.offline)) {
         legendEl.innerHTML = `<span class="legend-item" style="color:#94A3B8;">📡 Offline · Waiting for Network</span>`;
       } else {
+        const waitOrEarlyLegend = pendingStations > 0
+          ? `<span class="legend-item"><span class="legend-dot dot-wait"></span>${pendingStations} Wait</span>`
+          : `<span class="legend-item"><span class="legend-dot dot-early"></span>${earlyStations} Early</span>`;
         legendEl.innerHTML = `
           <span class="legend-item"><span class="legend-dot dot-ok"></span>${okStations} OK</span>
-          <span class="legend-item"><span class="legend-dot dot-early"></span>${earlyStations} Early</span>
+          ${waitOrEarlyLegend}
+          ${pendingStations > 0 && earlyStations > 0 ? `<span class="legend-item"><span class="legend-dot dot-early"></span>${earlyStations} Early</span>` : ''}
           <span class="legend-item"><span class="legend-dot dot-late"></span>${lateStations} Late</span>
           <span class="legend-item"><span class="legend-dot dot-missing"></span>${missingStations} Miss</span>
         `;
@@ -3227,16 +3316,19 @@ WIDGET_HTML = """<!DOCTYPE html>
     const miniBar = document.getElementById('miniStatusBar');
     const miniText = document.getElementById('miniStatusText');
     if (miniBar && miniText) {
-      miniBar.classList.remove('mini-ok', 'mini-early', 'mini-late', 'mini-missing', 'mini-offline');
+      miniBar.classList.remove('mini-ok', 'mini-wait', 'mini-early', 'mini-late', 'mini-missing', 'mini-offline');
       if (isOffline) {
         miniBar.classList.add('mini-offline');
         miniText.innerText = 'Offline';
       } else if (missingStations > 0) {
         miniBar.classList.add('mini-missing');
-        miniText.innerText = `${missingStations} Missing`;
+        miniText.innerText = `${missingStations} Miss`;
       } else if (lateStations > 0) {
         miniBar.classList.add('mini-late');
         miniText.innerText = `${lateStations} Late`;
+      } else if (pendingStations > 0) {
+        miniBar.classList.add('mini-wait');
+        miniText.innerText = `${pendingStations} Wait`;
       } else if (earlyStations > 0) {
         miniBar.classList.add('mini-early');
         miniText.innerText = `${earlyStations} Early`;
@@ -3285,11 +3377,12 @@ WIDGET_HTML = """<!DOCTYPE html>
     if (!st) return;
 
     const slots = st.slots || [];
-    let onTimeCount = 0, earlyCount = 0, lateCount = 0, missingCount = 0;
+    let onTimeCount = 0, earlyCount = 0, pendingCount = 0, lateCount = 0, missingCount = 0;
     slots.forEach(slot => {
       if (slot.status === 'ON_TIME') onTimeCount++;
       else if (slot.status === 'EARLY') earlyCount++;
-      else if (slot.status === 'LATE' || slot.status === 'VERY_LATE') lateCount++;
+      else if (slot.status === 'PENDING_GRACE') pendingCount++;
+      else if (slot.status === 'LATE' || slot.status === 'VERY_LATE' || slot.status === 'LATE_OVERDUE') lateCount++;
       else if (slot.status === 'MISSING') missingCount++;
     });
 
@@ -3303,6 +3396,9 @@ WIDGET_HTML = """<!DOCTYPE html>
     } else if (lateCount > 0) {
       badgeEl.innerText = `${lateCount} LATE`;
       badgeEl.className = 'feed-status-badge badge-late';
+    } else if (pendingCount > 0 && !isOfflineMode) {
+      badgeEl.innerText = `${pendingCount} WAITING`;
+      badgeEl.className = 'feed-status-badge badge-wait';
     } else if (earlyCount > 0) {
       badgeEl.innerText = `${earlyCount} EARLY`;
       badgeEl.className = 'feed-status-badge badge-early';
@@ -3316,6 +3412,7 @@ WIDGET_HTML = """<!DOCTYPE html>
       summaryEl.innerHTML = `
         <div class="dd-stat-chips">
           <span class="dd-chip badge-on-time">${onTimeCount} OK</span>
+          ${pendingCount > 0 ? `<span class="dd-chip badge-wait">${pendingCount} Wait</span>` : ''}
           <span class="dd-chip badge-early">${earlyCount} Early</span>
           <span class="dd-chip badge-late">${lateCount} Late</span>
           <span class="dd-chip badge-missing">${missingCount} Miss</span>
@@ -3335,7 +3432,8 @@ WIDGET_HTML = """<!DOCTYPE html>
       let cardClass = 'card-awaiting';
       if (slot.status === 'ON_TIME') { badgeClass = 'badge-on-time'; cardClass = 'card-ok'; }
       else if (slot.status === 'EARLY') { badgeClass = 'badge-early'; cardClass = 'card-early'; }
-      else if (slot.status === 'LATE' || slot.status === 'VERY_LATE') { badgeClass = 'badge-late'; cardClass = 'card-late'; }
+      else if (slot.status === 'PENDING_GRACE') { badgeClass = isOfflineMode ? 'badge-awaiting' : 'badge-wait'; cardClass = isOfflineMode ? 'card-awaiting' : 'card-wait'; }
+      else if (slot.status === 'LATE' || slot.status === 'VERY_LATE' || slot.status === 'LATE_OVERDUE') { badgeClass = 'badge-late'; cardClass = 'card-late'; }
       else if (slot.status === 'MISSING') { badgeClass = 'badge-missing'; cardClass = 'card-missing'; }
 
       const transLabel = slot.duplicate_badge || (slot.transmission_count > 1 ? `Collective Echo (${slot.transmission_count})` : 'Single Transmission');
@@ -3353,6 +3451,10 @@ WIDGET_HTML = """<!DOCTYPE html>
             : '';
           timingInfo = slot.filing_time ? `Filed ${slot.filing_time}${deltaStr}` : `Transmissions: ${slot.transmission_count}${deltaStr}`;
         }
+      } else if (slot.status === 'PENDING_GRACE') {
+        timingInfo = 'Due now · awaiting SYNOP in 15m grace window';
+      } else if (slot.status === 'LATE_OVERDUE') {
+        timingInfo = 'Overdue · +15m grace window passed';
       } else if (slot.status === 'MISSING') {
         timingInfo = 'Not received within +30m SLA';
       }

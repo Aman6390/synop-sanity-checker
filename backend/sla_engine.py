@@ -119,6 +119,7 @@ class SLAEngine:
         counts = {
             "on_time": 0,
             "early": 0,
+            "pending": 0,
             "late": 0,
             "missing": 0,
             "awaiting": 0,
@@ -287,11 +288,13 @@ class SLAEngine:
                     badge_text = "Missing / Very Late"
                     counts["missing"] += 1
                 elif current_utc >= slot_time:
-                    mins_past = int((current_utc - slot_time).total_seconds() / 60.0)
-                    if mins_past <= 15:
+                    elapsed_mins = (current_utc - slot_time).total_seconds() / 60.0
+                    mins_past = int(elapsed_mins)
+                    if elapsed_mins <= 15.0:
                         status = "PENDING_GRACE"
-                        severity = "yellow"
+                        severity = "sky"
                         badge_text = f"Pending ({mins_past}m into window)"
+                        counts["pending"] += 1
                     else:
                         status = "LATE_OVERDUE"
                         severity = "red"
@@ -330,6 +333,10 @@ class SLAEngine:
             overall_severity = "red"
             overall_status = "EXTREME_RED_ALERT"
             status_desc = f"{counts['missing']} Missing, {counts['late']} Late"
+        elif counts["pending"] > 0:
+            overall_severity = "sky"
+            overall_status = "PENDING_GRACE"
+            status_desc = f"{counts['pending']} Pending"
         elif counts["early"] > 0 and counts["on_time"] == 0:
             overall_severity = "yellow"
             overall_status = "YELLOW_ALERT"
