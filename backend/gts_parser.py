@@ -1,5 +1,5 @@
 import re
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, Tuple
 
 class GTSParser:
     """
@@ -33,50 +33,84 @@ class GTSParser:
             return "REMARKS"
         return "OTHER"
 
+    @staticmethod
+    def _parse_wmo_timestamp(b_text: str) -> tuple[str, str, str, str, Optional[tuple[int, int, int]]]:
+        """Extracts WMO header fields (bulletin_id, origin, YYGGgg, BBB) and parsed (day, hour, min)."""
+        m_hdr = re.search(r'\b([A-Z]{4}\d{2})\s+([A-Z]{4})\s+(\d{6})(?:\s+([A-Z0-9]{3}))?', b_text)
+        if m_hdr:
+            bulletin_id, originating_center, header_timestamp, bbb = (
+                m_hdr.group(1), m_hdr.group(2), m_hdr.group(3), m_hdr.group(4) or ""
+            )
+        else:
+            lines = [l.strip() for l in b_text.splitlines() if l.strip()]
+            header_parts = lines[1].split() if len(lines) > 1 else []
+            bulletin_id = header_parts[0] if len(header_parts) > 0 else ""
+            originating_center = header_parts[1] if len(header_parts) > 1 else ""
+            header_timestamp = header_parts[2] if len(header_parts) > 2 else ""
+            bbb = header_parts[3] if len(header_parts) > 3 else ""
+
+        parsed_ts = None
+        if len(header_timestamp) == 6 and header_timestamp.isdigit():
+            d, h, m = int(header_timestamp[:2]), int(header_timestamp[2:4]), int(header_timestamp[4:6])
+            if 1 <= d <= 31 and 0 <= h <= 23 and 0 <= m <= 59:
+                parsed_ts = (d, h, m)
+        return bulletin_id, originating_center, header_timestamp, bbb, parsed_ts
+
     @classmethod
     def parse_bulletin_stream(cls, raw_text: str) -> Dict[str, Any]:
         """
         Parses full GTS bulletin stream by splitting on WMO 'NNNN' delimiters.
-        Enforces intra-bulletin deduplication (max 1 report per station between NNNN).
+        Enforces intra-bulletin deduplication (max 1 report per station between NNNN),
+        and flags forward clock-typo headers positioned far ahead of subsequent stream traffic.
         """
         # Strip zero-width spaces / BOM artifacts before parsing WMO headers
         raw_text = re.sub(r'[\u200b-\u200f\ufeff]', '', raw_text or '')
-        # Split stream by NNNN
         raw_blocks = re.split(r'NNNN', raw_text)
-        
+
         synops_by_station: Dict[str, List[Dict[str, Any]]] = {}
         activity_by_station: Dict[str, List[Dict[str, Any]]] = {}
         total_bulletins = 0
 
+        parsed_blocks = []
+        base_day: Optional[int] = None
         for b_idx, block in enumerate(raw_blocks):
             b_text = block.strip()
             if not b_text:
                 continue
+            bulletin_id, originating_center, header_timestamp, bbb, parsed_ts = cls._parse_wmo_timestamp(b_text)
+            rel_mins: Optional[int] = None
+            if parsed_ts is not None:
+                d, h, m = parsed_ts
+                if base_day is None:
+                    base_day = d
+                dd = d - base_day
+                if dd < -15:
+                    dd += 30
+                elif dd > 15:
+                    dd -= 30
+                rel_mins = dd * 1440 + h * 60 + m
+            parsed_blocks.append((b_idx, b_text, bulletin_id, originating_center, header_timestamp, bbb, rel_mins))
 
+        # Flag blocks whose WMO timestamp sits >= 90m ahead of the median of the next 15 blocks
+        future_typo_indices = set()
+        for pos, item in enumerate(parsed_blocks):
+            cur_mins = item[6]
+            if cur_mins is None:
+                continue
+            after_mins = [x[6] for x in parsed_blocks[pos + 1: pos + 16] if x[6] is not None]
+            if len(after_mins) >= 5:
+                after_sorted = sorted(after_mins)
+                med = after_sorted[len(after_sorted) // 2]
+                if cur_mins - med >= 90:
+                    future_typo_indices.add(item[0])
+
+        for b_idx, b_text, bulletin_id, originating_center, header_timestamp, bbb, _ in parsed_blocks:
             total_bulletins += 1
-
-            # Extract sequence number if present (ZCZC xxx)
             m_seq = re.search(r'ZCZC\s+(\d+)', b_text)
             seq_num = m_seq.group(1) if m_seq else ""
-
-            # Extract WMO header line: TTAAii CCCC YYGGgg [BBB]
-            m_hdr = re.search(r'\b([A-Z]{4}\d{2})\s+([A-Z]{4})\s+(\d{6})(?:\s+([A-Z0-9]{3}))?', b_text)
-            if m_hdr:
-                bulletin_id = m_hdr.group(1)
-                originating_center = m_hdr.group(2)
-                header_timestamp = m_hdr.group(3)
-                bbb = m_hdr.group(4) or ""
-            else:
-                # Fallback to splitting lines
-                lines = [l.strip() for l in b_text.splitlines() if l.strip()]
-                header_parts = lines[1].split() if len(lines) > 1 else []
-                bulletin_id = header_parts[0] if len(header_parts) > 0 else ""
-                originating_center = header_parts[1] if len(header_parts) > 1 else ""
-                header_timestamp = header_parts[2] if len(header_parts) > 2 else ""
-                bbb = header_parts[3] if len(header_parts) > 3 else ""
-
             is_correction = bool(bbb and re.match(r'^(COR|AMD|CC[A-Z])$', bbb, re.IGNORECASE))
             mtype = cls.classify_bulletin_type(bulletin_id, b_text)
+            is_future_typo = b_idx in future_typo_indices
 
             # Check if this bulletin block contains an AAXX surface synop section
             if "AAXX" in b_text:
@@ -89,6 +123,7 @@ class GTSParser:
                     bbb=bbb,
                     is_correction=is_correction,
                     block_index=b_idx,
+                    is_future_typo=is_future_typo,
                     synops_by_station=synops_by_station,
                     activity_by_station=activity_by_station
                 )
@@ -122,7 +157,8 @@ class GTSParser:
         is_correction: bool,
         block_index: int,
         synops_by_station: Dict[str, List[Dict[str, Any]]],
-        activity_by_station: Dict[str, List[Dict[str, Any]]]
+        activity_by_station: Dict[str, List[Dict[str, Any]]],
+        is_future_typo: bool = False,
     ):
         """
         Isolates the AAXX section within the NNNN block, cuts off trailing non-AAXX sections,
@@ -205,6 +241,7 @@ class GTSParser:
                 "is_correction": is_correction,
                 "is_collective": is_collective,
                 "block_index": block_index,
+                "is_future_typo": is_future_typo,
                 "type": "SYNOP (Surface AAXX)"
             }
 

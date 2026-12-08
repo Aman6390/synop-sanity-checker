@@ -86,6 +86,12 @@ def normalize_synop_text(text: str) -> str:
     return t
 
 
+def _synop_weather_core(text: str) -> str:
+    """Extracts normalized main/333 weather core ignoring optional national 555 remarks."""
+    t = normalize_synop_text(text or "")
+    return re.sub(r'\s+555\b.*$', '', t).strip()
+
+
 class SLAEngine:
     """
     Evaluates timeliness and SLA status for each synoptic hour per station.
@@ -107,13 +113,18 @@ class SLAEngine:
 
         required_hours = set(station_config.get("required_hours", SYNOPTIC_HOURS))
 
-        # Group received synops by (observation_day, observation_hour) and hour fallback
+        # Group received synops by (observation_day, observation_hour) skipping stream-flagged future typos
         synops_by_hour: Dict[str, List[Dict[str, Any]]] = {}
         for s in received_synops:
+            if s.get("is_future_typo"):
+                continue
             h = s.get("observation_hour", "0000")
             if h not in synops_by_hour:
                 synops_by_hour[h] = []
             synops_by_hour[h].append(s)
+
+        # Track core weather groups from earlier valid slots today to catch mis-headered copies
+        seen_earlier_cores: Dict[str, int] = {}
 
         slot_evaluations: Dict[str, Any] = {}
         counts = {
@@ -155,14 +166,28 @@ class SLAEngine:
             hour_int = int(hour[:2])
             slot_time = current_utc.replace(hour=hour_int, minute=0, second=0, microsecond=0)
             expected_day = f"{slot_time.day:02d}"
+            earliest_valid_dt = slot_time - timedelta(minutes=45)
 
             all_hour_reports = synops_by_hour.get(hour, [])
-            reports = [
-                r for r in all_hour_reports
-                if not r.get("observation_day")
-                or not str(r.get("observation_day")).isdigit()
-                or str(r.get("observation_day")).zfill(2) == expected_day
-            ]
+            if current_utc < earliest_valid_dt:
+                # Impossible for a legitimate SYNOP of this future hour to exist >45m ahead
+                reports = []
+            else:
+                reports = []
+                for r in all_hour_reports:
+                    obs_day = r.get("observation_day")
+                    if obs_day and str(obs_day).isdigit() and str(obs_day).zfill(2) != expected_day:
+                        continue
+                    # Reject reports matching an earlier slot's weather core sent from a later block
+                    core = _synop_weather_core(r.get("raw_text", ""))
+                    blk = r.get("block_index")
+                    if core and isinstance(blk, int) and core in seen_earlier_cores and blk < seen_earlier_cores[core]:
+                        continue
+                    reports.append(r)
+                    if core and isinstance(blk, int):
+                        prev_blk = seen_earlier_cores.get(core)
+                        if prev_blk is None or blk > prev_blk:
+                            seen_earlier_cores[core] = blk
             trans_count = len(reports)
 
             if trans_count > 0:
