@@ -137,7 +137,7 @@ DEFAULT_POLLING_SETTINGS = {
     "early_exit_on_complete": True,  # drop to idle as soon as all stations report
 }
 
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 GITHUB_REPO = "Aman6390/synop-sanity-checker"
 GITHUB_RELEASE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 SHARE_APP_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -1411,23 +1411,30 @@ class UpdateManager:
         return (
             "@echo off\r\n"
             "setlocal\r\n"
-            f'set "PID={int(pid)}"\r\n'
             f'set "SRC={staged_exe}"\r\n'
             f'set "DST={target_exe}"\r\n'
             f'set "BAK={backup_exe}"\r\n'
+            "ping -n 2 127.0.0.1 >NUL\r\n"
             "for /L %%i in (1,1,30) do (\r\n"
-            '  tasklist /FI "PID eq %PID%" 2>NUL | find /I "%PID%" >NUL\r\n'
-            "  if errorlevel 1 goto apply\r\n"
-            "  timeout /t 1 /nobreak >NUL\r\n"
+            '  if exist "%BAK%" del /F /Q "%BAK%" >NUL 2>&1\r\n'
+            '  if exist "%DST%" (\r\n'
+            '    move /Y "%DST%" "%BAK%" >NUL 2>&1\r\n'
+            "    if not errorlevel 1 goto copy_new\r\n"
+            "  ) else (\r\n"
+            "    goto copy_new\r\n"
+            "  )\r\n"
+            "  ping -n 2 127.0.0.1 >NUL\r\n"
             ")\r\n"
-            ":apply\r\n"
-            'if exist "%BAK%" del /F /Q "%BAK%" >NUL 2>&1\r\n'
-            'move /Y "%DST%" "%BAK%" >NUL 2>&1\r\n'
-            'move /Y "%SRC%" "%DST%" >NUL 2>&1\r\n'
+            'del /F /Q "%~f0" >NUL 2>&1\r\n'
+            "exit /b 1\r\n"
+            ":copy_new\r\n"
+            'copy /Y "%SRC%" "%DST%" >NUL 2>&1\r\n'
             "if errorlevel 1 (\r\n"
             '  if exist "%BAK%" move /Y "%BAK%" "%DST%" >NUL 2>&1\r\n'
+            '  del /F /Q "%~f0" >NUL 2>&1\r\n'
             "  exit /b 1\r\n"
             ")\r\n"
+            'del /F /Q "%SRC%" >NUL 2>&1\r\n'
             'if exist "%BAK%" del /F /Q "%BAK%" >NUL 2>&1\r\n'
             'start "" "%DST%"\r\n'
             'del /F /Q "%~f0" >NUL 2>&1\r\n'
@@ -1602,18 +1609,34 @@ class UpdateManager:
             with open(updater_cmd, "w", encoding="utf-8") as f:
                 f.write(script_text)
 
-            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+            # Use CREATE_NO_WINDOW without DETACHED_PROCESS so cmd.exe and child commands never spawn visible consoles
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 0)
+            startupinfo.wShowWindow = 0
             subprocess.Popen(
                 ["cmd.exe", "/c", updater_cmd],
                 cwd=self.updates_dir,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                startupinfo=startupinfo,
                 creationflags=creation_flags,
                 close_fds=True,
             )
 
+            def _force_exit():
+                os._exit(0)
+
             def _exit_for_update():
-                global _widget_window
+                global _widget_window, _instance_mutex
+                threading.Timer(1.5, _force_exit).start()
+                try:
+                    if _instance_mutex and _CloseHandle is not None:
+                        _CloseHandle(_instance_mutex)
+                        _instance_mutex = None
+                except Exception:
+                    pass
                 try:
                     if _widget_window is not None:
                         _widget_window.destroy()
@@ -4511,7 +4534,7 @@ WIDGET_HTML = """<!DOCTYPE html>
     <div class="setting-group">
       <div class="setting-label-row">
         <span>App Updates (OTA)</span>
-        <span class="setting-val-tag" id="appVersionTag">v1.2.1</span>
+        <span class="setting-val-tag" id="appVersionTag">v1.2.2</span>
       </div>
       <div id="updateStatusText" style="font-size: 0.62rem; color: var(--text-secondary);">
         Check GitHub Releases for the latest Windows build.

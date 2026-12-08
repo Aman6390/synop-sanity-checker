@@ -289,3 +289,25 @@ def test_sound_mute_persists_across_restart_and_ota_update_manager(tmp_path, mon
         assert r3["tag_name"] == "v10.0.0"
         assert r3["expected_sha256"] == "b" * 64
 
+    # Verify Windows updater script never uses tasklist/find/timeout and never combines DETACHED_PROCESS
+    script = mgr._build_windows_updater_script(1234, r"C:\tmp\new.exe", r"E:\app\IMD-SYNOP-Widget.exe")
+    assert "tasklist" not in script.lower()
+    assert "find " not in script.lower()
+    assert "timeout " not in script.lower()
+    assert "ping -n 2 127.0.0.1" in script
+    assert "copy /Y" in script
+    if os.name == "nt":
+        staged_file = tmp_path / "updates" / "IMD-SYNOP-Widget.new.exe"
+        staged_file.parent.mkdir(parents=True, exist_ok=True)
+        staged_file.write_bytes(b"MZ" + b"\x00" * 100)
+        mgr._staged_exe = str(staged_file)
+        monkeypatch.setattr(widget.sys, "frozen", True, raising=False)
+        with patch("widget.subprocess.Popen") as mock_popen:
+            with patch("widget.threading.Timer"):
+                res_apply = mgr.apply_staged_update()
+        assert res_apply["success"] is True
+        popen_kwargs = mock_popen.call_args.kwargs
+        assert popen_kwargs["creationflags"] & widget.subprocess.CREATE_NO_WINDOW
+        assert not (popen_kwargs["creationflags"] & getattr(widget.subprocess, "DETACHED_PROCESS", 0x00000008))
+        assert popen_kwargs["stdin"] == widget.subprocess.DEVNULL
+
