@@ -113,18 +113,59 @@ class SLAEngine:
 
         required_hours = set(station_config.get("required_hours", SYNOPTIC_HOURS))
 
-        # Group received synops by (observation_day, observation_hour) skipping stream-flagged future typos
+        # Track valid vs mis-headered future reports
+        today_day = f"{current_utc.day:02d}"
+        seen_sanity_keys = set()
+        sanity_flags: List[Dict[str, Any]] = []
+
+        def _record_sanity_flag(rep: Dict[str, Any], hour_key: str, reason: str, flag_type: str) -> None:
+            dedup_key = (
+                rep.get("bulletin_id", ""),
+                rep.get("seq_num", ""),
+                rep.get("header_timestamp", ""),
+                hour_key,
+                rep.get("block_index"),
+            )
+            if dedup_key in seen_sanity_keys:
+                return
+            seen_sanity_keys.add(dedup_key)
+            ctx_ts = rep.get("stream_context_timestamp", "")
+            ctx_lbl = f"{ctx_ts[2:4]}:{ctx_ts[4:6]} UTC" if len(ctx_ts) == 6 and ctx_ts.isdigit() else ""
+            sanity_flags.append({
+                "type": flag_type,
+                "hour": hour_key,
+                "label": f"{hour_key[:2]}Z",
+                "header_timestamp": rep.get("header_timestamp", ""),
+                "stream_context": ctx_lbl,
+                "bulletin_id": rep.get("bulletin_id", ""),
+                "seq_num": rep.get("seq_num", ""),
+                "originating_center": rep.get("originating_center", ""),
+                "raw_text": rep.get("raw_text", ""),
+                "message": reason,
+            })
+
+        # Group received synops by observation_hour skipping stream-flagged future typos (recorded as sanity flags)
         synops_by_hour: Dict[str, List[Dict[str, Any]]] = {}
         for s in received_synops:
-            if s.get("is_future_typo"):
-                continue
             h = s.get("observation_hour", "0000")
+            if s.get("is_future_typo"):
+                obs_day = s.get("observation_day")
+                if not obs_day or not str(obs_day).isdigit() or str(obs_day).zfill(2) == today_day:
+                    ctx_ts = s.get("stream_context_timestamp", "")
+                    ctx_txt = f" during ~{ctx_ts[2:4]}:{ctx_ts[4:6]} UTC stream" if len(ctx_ts) == 6 and ctx_ts.isdigit() else ""
+                    _record_sanity_flag(
+                        s,
+                        h,
+                        f"Mistyped {h[:2]}Z header ({s.get('header_timestamp', h)}) transmitted{ctx_txt}",
+                        "MISHEADERED_FUTURE_TIME",
+                    )
+                continue
             if h not in synops_by_hour:
                 synops_by_hour[h] = []
             synops_by_hour[h].append(s)
 
         # Track core weather groups from earlier valid slots today to catch mis-headered copies
-        seen_earlier_cores: Dict[str, int] = {}
+        seen_earlier_cores: Dict[str, tuple[int, str]] = {}
 
         slot_evaluations: Dict[str, Any] = {}
         counts = {
@@ -134,7 +175,8 @@ class SLAEngine:
             "late": 0,
             "missing": 0,
             "awaiting": 0,
-            "not_scheduled": 0
+            "not_scheduled": 0,
+            "sanity_flags": 0,
         }
 
         for hour in SYNOPTIC_HOURS:
@@ -171,6 +213,15 @@ class SLAEngine:
             all_hour_reports = synops_by_hour.get(hour, [])
             if current_utc < earliest_valid_dt:
                 # Impossible for a legitimate SYNOP of this future hour to exist >45m ahead
+                for r in all_hour_reports:
+                    obs_day = r.get("observation_day")
+                    if not obs_day or not str(obs_day).isdigit() or str(obs_day).zfill(2) == expected_day:
+                        _record_sanity_flag(
+                            r,
+                            hour,
+                            f"Future {hour[:2]}Z header ({r.get('header_timestamp', hour)}) received at {current_utc.strftime('%H:%M UTC')}",
+                            "FUTURE_TIMESTAMP",
+                        )
                 reports = []
             else:
                 reports = []
@@ -181,13 +232,20 @@ class SLAEngine:
                     # Reject reports matching an earlier slot's weather core sent from a later block
                     core = _synop_weather_core(r.get("raw_text", ""))
                     blk = r.get("block_index")
-                    if core and isinstance(blk, int) and core in seen_earlier_cores and blk < seen_earlier_cores[core]:
+                    if core and isinstance(blk, int) and core in seen_earlier_cores and blk < seen_earlier_cores[core][0]:
+                        earlier_hr = seen_earlier_cores[core][1]
+                        _record_sanity_flag(
+                            r,
+                            hour,
+                            f"Mistyped {hour[:2]}Z header ({r.get('header_timestamp', hour)}) duplicates {earlier_hr[:2]}Z report",
+                            "DUPLICATE_EARLIER_OBS",
+                        )
                         continue
                     reports.append(r)
                     if core and isinstance(blk, int):
-                        prev_blk = seen_earlier_cores.get(core)
-                        if prev_blk is None or blk > prev_blk:
-                            seen_earlier_cores[core] = blk
+                        prev = seen_earlier_cores.get(core)
+                        if prev is None or blk > prev[0]:
+                            seen_earlier_cores[core] = (blk, hour)
             trans_count = len(reports)
 
             if trans_count > 0:
@@ -371,6 +429,8 @@ class SLAEngine:
             overall_status = "ALL_NORMAL"
             status_desc = f"{counts['on_time']} On Time"
 
+        counts["sanity_flags"] = len(sanity_flags)
+
         return {
             "station_id": station_config["id"],
             "station_name": station_config["name"],
@@ -379,6 +439,8 @@ class SLAEngine:
             "required_hours": station_config.get("required_hours", SYNOPTIC_HOURS),
             "slots": slot_evaluations,
             "counts": counts,
+            "sanity_flags": sanity_flags,
+            "sanity_flag_count": len(sanity_flags),
             "overall_status": overall_status,
             "overall_severity": overall_severity,
             "status_desc": status_desc

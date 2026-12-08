@@ -601,6 +601,7 @@ class WidgetBackend:
             total_late = 0
             total_missing = 0
             total_early = 0
+            total_sanity_flags = 0
             late_alerts = []
 
             for st_cfg in stations:
@@ -679,10 +680,12 @@ class WidgetBackend:
                     })
 
                 counts = eval_res.get("counts", {})
+                sanity_flags = eval_res.get("sanity_flags", [])
                 total_on_time += counts.get("on_time", 0)
                 total_late += counts.get("late", 0)
                 total_missing += counts.get("missing", 0)
                 total_early += counts.get("early", 0)
+                total_sanity_flags += len(sanity_flags)
 
                 evaluated_stations.append({
                     "id": st_id,
@@ -691,6 +694,8 @@ class WidgetBackend:
                     "required_count": len(st_cfg.get("required_hours", SYNOPTIC_HOURS)),
                     "overall_status": eval_res.get("overall_status", "ALL_NORMAL"),
                     "counts": counts,
+                    "sanity_flags": sanity_flags,
+                    "sanity_flag_count": len(sanity_flags),
                     "slots": slots_data,
                 })
 
@@ -730,6 +735,7 @@ class WidgetBackend:
                     "late_slots": total_late,
                     "missing_slots": total_missing,
                     "early_slots": total_early,
+                    "sanity_flags_total": total_sanity_flags,
                 },
                 "stations": evaluated_stations,
             }
@@ -1722,6 +1728,7 @@ WIDGET_HTML = """<!DOCTYPE html>
   .dot-ok { background: #10B981; box-shadow: 0 0 5px rgba(16, 185, 129, 0.6); }
   .dot-wait { background: #38BDF8; box-shadow: 0 0 5px rgba(56, 189, 248, 0.7); animation: waitDotPulse 1.5s ease-in-out infinite; }
   .dot-early { background: #EAB308; box-shadow: 0 0 5px rgba(234, 179, 8, 0.6); }
+  .dot-sanity { background: #F59E0B; box-shadow: 0 0 5px rgba(245, 158, 11, 0.7); }
   .dot-late { background: #F97316; box-shadow: 0 0 5px rgba(249, 115, 22, 0.6); }
   .dot-missing { background: #EF4444; box-shadow: 0 0 5px rgba(239, 68, 68, 0.6); }
 
@@ -1854,6 +1861,35 @@ WIDGET_HTML = """<!DOCTYPE html>
     box-shadow: none;
   }
 
+  /* Amber Accent: Sanity / Operator Header Mistake (e.g. 12Z sent at 03Z) */
+  .station-box.box-sanity {
+    background: linear-gradient(145deg, rgba(16, 185, 129, 0.14), rgba(245, 158, 11, 0.16));
+    border: 1px solid rgba(245, 158, 11, 0.72);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 2px 10px rgba(245, 158, 11, 0.18);
+  }
+  .station-box.box-sanity:hover {
+    border-color: rgba(251, 191, 36, 0.95);
+    box-shadow: 0 4px 12px rgba(245, 158, 11, 0.32);
+  }
+
+  .box-id-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    min-width: 0;
+  }
+
+  .box-sanity-pill {
+    font-size: 0.50rem;
+    font-weight: 800;
+    line-height: 1.1;
+    padding: 1px 3px;
+    border-radius: 3px;
+    background: rgba(245, 158, 11, 0.32);
+    border: 1px solid rgba(251, 191, 36, 0.65);
+    color: #FDE68A;
+  }
+
   .box-top {
     display: flex;
     align-items: center;
@@ -1897,6 +1933,7 @@ WIDGET_HTML = """<!DOCTYPE html>
     animation: waitDotPulse 1.5s ease-in-out infinite;
   }
   .tag-early { background: rgba(234, 179, 8, 0.35); color: #FEF08A; }
+  .tag-sanity { background: rgba(245, 158, 11, 0.34); color: #FDE68A; border: 1px solid rgba(251, 191, 36, 0.45); }
   .tag-late { background: rgba(249, 115, 22, 0.38); color: #FED7AA; }
   .tag-missing { background: rgba(239, 68, 68, 0.40); color: #FECACA; }
   .tag-offline { background: rgba(100, 116, 139, 0.35); color: #CBD5E1; }
@@ -2115,6 +2152,7 @@ WIDGET_HTML = """<!DOCTYPE html>
   .badge-on-time { background: rgba(16, 185, 129, 0.18); color: #34D399; border: 1px solid rgba(16, 185, 129, 0.35); }
   .badge-wait { background: rgba(56, 189, 248, 0.20); color: #7DD3FC; border: 1px solid rgba(56, 189, 248, 0.45); }
   .badge-early { background: rgba(234, 179, 8, 0.20); color: #FACC15; border: 1px solid rgba(234, 179, 8, 0.45); }
+  .badge-sanity { background: rgba(245, 158, 11, 0.22); color: #FCD34D; border: 1px solid rgba(251, 191, 36, 0.50); }
   .badge-late { background: rgba(249, 115, 22, 0.20); color: #FB923C; border: 1px solid rgba(249, 115, 22, 0.45); }
   .badge-missing { background: rgba(239, 68, 68, 0.22); color: #F87171; border: 1px solid rgba(239, 68, 68, 0.45); }
   .badge-awaiting { background: rgba(100, 116, 139, 0.2); color: #94A3B8; border: 1px solid rgba(100, 116, 139, 0.25); }
@@ -2148,6 +2186,12 @@ WIDGET_HTML = """<!DOCTYPE html>
   .feed-card.card-wait .feed-hour-chip { background: #0284C7; }
   .feed-card.card-early { border-left: 3px solid #EAB308; }
   .feed-card.card-early .feed-hour-chip { background: #CA8A04; }
+  .feed-card.card-sanity {
+    background: rgba(245, 158, 11, 0.09);
+    border: 1px solid rgba(245, 158, 11, 0.35);
+    border-left: 3px solid #F59E0B;
+  }
+  .feed-card.card-sanity .feed-hour-chip { background: #D97706; }
   .feed-card.card-late { border-left: 3px solid #F97316; }
   .feed-card.card-late .feed-hour-chip { background: #EA580C; }
   .feed-card.card-missing { border-left: 3px solid #EF4444; }
@@ -2389,6 +2433,7 @@ WIDGET_HTML = """<!DOCTYPE html>
   .mini-ok .capsule-dot { background: #10B981; box-shadow: 0 0 6px #10B981; }
   .mini-wait .capsule-dot { background: #38BDF8; box-shadow: 0 0 6px #38BDF8; animation: waitDotPulse 1.5s ease-in-out infinite; }
   .mini-early .capsule-dot { background: #FACC15; box-shadow: 0 0 6px #FACC15; }
+  .mini-sanity .capsule-dot { background: #F59E0B; box-shadow: 0 0 6px #F59E0B; }
   .mini-late .capsule-dot { background: #F97316; box-shadow: 0 0 6px #F97316; }
   .mini-missing .capsule-dot { background: #EF4444; box-shadow: 0 0 6px #EF4444; animation: livePulse 1.2s infinite; }
   .mini-offline .capsule-dot { background: #94A3B8; box-shadow: none; }
@@ -2446,6 +2491,11 @@ WIDGET_HTML = """<!DOCTYPE html>
     background: linear-gradient(135deg, #422006, #1F1A0E);
     border: 1.5px solid rgba(234, 179, 8, 0.72);
     color: #FEF08A;
+  }
+  .mini-status-bar.mini-sanity {
+    background: linear-gradient(135deg, #451A03, #1E293B);
+    border: 1.5px solid rgba(245, 158, 11, 0.78);
+    color: #FDE68A;
   }
   .mini-status-bar.mini-late {
     background: linear-gradient(135deg, #431407, #22140E);
@@ -3222,11 +3272,15 @@ WIDGET_HTML = """<!DOCTYPE html>
       return;
     }
 
-    let okStations = 0, earlyStations = 0, pendingStations = 0, lateStations = 0, missingStations = 0;
+    let okStations = 0, earlyStations = 0, pendingStations = 0, lateStations = 0, missingStations = 0, sanityStations = 0;
     let boxesHtml = '';
+
+    const escHtml = (v) => String(v || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
     data.stations.forEach(st => {
       const slots = st.slots || [];
+      const sanityFlags = (!st.offline && !isOffline) ? (st.sanity_flags || []) : [];
+      const hasSanityFlag = sanityFlags.length > 0;
       let onTimeCount = 0, earlyCount = 0, pendingCount = 0, lateCount = 0, missingCount = 0, expectedCount = 0;
       let dotsHtml = '';
 
@@ -3239,12 +3293,13 @@ WIDGET_HTML = """<!DOCTYPE html>
         else if (slot.status === 'MISSING') { missingCount++; expectedCount++; dotCls = 'ms-missing'; }
         else if (slot.status === 'NOT_SCHEDULED') { dotCls = 'ms-not-scheduled'; }
 
-        dotsHtml += `<span class="mini-slot ${dotCls}" title="${slot.hour.slice(0,2)}Z: ${slot.badge_text}"></span>`;
+        dotsHtml += `<span class="mini-slot ${dotCls}" title="${slot.hour.slice(0,2)}Z: ${escHtml(slot.badge_text)}"></span>`;
       });
 
       let boxCls = 'box-ok';
       let tagCls = 'tag-ok';
       let tagText = 'OK';
+      if (hasSanityFlag) sanityStations++;
 
       if (st.offline) {
         boxCls = 'box-offline';
@@ -3265,6 +3320,10 @@ WIDGET_HTML = """<!DOCTYPE html>
         tagCls = 'tag-wait';
         tagText = '<span class="tag-wait-dot"></span>WAIT';
         pendingStations++;
+      } else if (hasSanityFlag) {
+        boxCls = 'box-sanity';
+        tagCls = 'tag-sanity';
+        tagText = sanityFlags.length > 1 ? `⚠ ${sanityFlags.length} TYPO` : '⚠ TYPO';
       } else if (earlyCount > 0) {
         boxCls = 'box-early';
         tagCls = 'tag-early';
@@ -3276,14 +3335,25 @@ WIDGET_HTML = """<!DOCTYPE html>
 
       const receivedTotal = onTimeCount + earlyCount + lateCount;
       const countText = st.offline ? '--' : (expectedCount > 0 ? `${receivedTotal}/${expectedCount}` : '0/0');
+      const sanityMsg = hasSanityFlag ? sanityFlags.map(f => f.message).join(' | ') : '';
+      const boxTitle = hasSanityFlag
+        ? `${st.name} (${st.id}) - ⚠ ${sanityMsg}`
+        : `${st.name} (${st.id}) - Click for details`;
+      const showMiniSanityPill = hasSanityFlag && boxCls !== 'box-sanity';
+      const sanityPillHtml = showMiniSanityPill
+        ? `<span class="box-sanity-pill" title="${escHtml(sanityMsg)}">⚠</span>`
+        : '';
 
       boxesHtml += `
-        <div class="station-box ${boxCls}" onclick="openDrilldown('${st.id}')" title="${st.name} (${st.id}) - Click for details">
+        <div class="station-box ${boxCls}" onclick="openDrilldown('${st.id}')" title="${escHtml(boxTitle)}">
           <div class="box-top">
-            <span class="box-id">${st.id}</span>
+            <span class="box-id-wrap">
+              <span class="box-id">${st.id}</span>
+              ${sanityPillHtml}
+            </span>
             <span class="box-status-tag ${tagCls}">${tagText}</span>
           </div>
-          <div class="box-name">${st.name}</div>
+          <div class="box-name">${escHtml(st.name)}</div>
           <div class="box-bottom">
             <div class="box-dots">${dotsHtml}</div>
             <span class="box-count">${countText}</span>
@@ -3299,13 +3369,16 @@ WIDGET_HTML = """<!DOCTYPE html>
       if (isOffline && data.stations.every(s => s.offline)) {
         legendEl.innerHTML = `<span class="legend-item" style="color:#94A3B8;">📡 Offline · Waiting for Network</span>`;
       } else {
-        const waitOrEarlyLegend = pendingStations > 0
+        const secondSlot = pendingStations > 0
           ? `<span class="legend-item"><span class="legend-dot dot-wait"></span>${pendingStations} Wait</span>`
-          : `<span class="legend-item"><span class="legend-dot dot-early"></span>${earlyStations} Early</span>`;
+          : (sanityStations > 0
+            ? `<span class="legend-item"><span class="legend-dot dot-sanity"></span>${sanityStations} Typo</span>`
+            : `<span class="legend-item"><span class="legend-dot dot-early"></span>${earlyStations} Early</span>`);
         legendEl.innerHTML = `
           <span class="legend-item"><span class="legend-dot dot-ok"></span>${okStations} OK</span>
-          ${waitOrEarlyLegend}
-          ${pendingStations > 0 && earlyStations > 0 ? `<span class="legend-item"><span class="legend-dot dot-early"></span>${earlyStations} Early</span>` : ''}
+          ${secondSlot}
+          ${pendingStations > 0 && sanityStations > 0 ? `<span class="legend-item"><span class="legend-dot dot-sanity"></span>${sanityStations} Typo</span>` : ''}
+          ${pendingStations > 0 && earlyStations > 0 && sanityStations === 0 ? `<span class="legend-item"><span class="legend-dot dot-early"></span>${earlyStations} Early</span>` : ''}
           <span class="legend-item"><span class="legend-dot dot-late"></span>${lateStations} Late</span>
           <span class="legend-item"><span class="legend-dot dot-missing"></span>${missingStations} Miss</span>
         `;
@@ -3316,7 +3389,7 @@ WIDGET_HTML = """<!DOCTYPE html>
     const miniBar = document.getElementById('miniStatusBar');
     const miniText = document.getElementById('miniStatusText');
     if (miniBar && miniText) {
-      miniBar.classList.remove('mini-ok', 'mini-wait', 'mini-early', 'mini-late', 'mini-missing', 'mini-offline');
+      miniBar.classList.remove('mini-ok', 'mini-wait', 'mini-sanity', 'mini-early', 'mini-late', 'mini-missing', 'mini-offline');
       if (isOffline) {
         miniBar.classList.add('mini-offline');
         miniText.innerText = 'Offline';
@@ -3329,6 +3402,9 @@ WIDGET_HTML = """<!DOCTYPE html>
       } else if (pendingStations > 0) {
         miniBar.classList.add('mini-wait');
         miniText.innerText = `${pendingStations} Wait`;
+      } else if (sanityStations > 0) {
+        miniBar.classList.add('mini-sanity');
+        miniText.innerText = `${sanityStations} Typo`;
       } else if (earlyStations > 0) {
         miniBar.classList.add('mini-early');
         miniText.innerText = `${earlyStations} Early`;
@@ -3377,6 +3453,8 @@ WIDGET_HTML = """<!DOCTYPE html>
     if (!st) return;
 
     const slots = st.slots || [];
+    const sanityFlags = st.sanity_flags || [];
+    const escHtml = (v) => String(v || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
     let onTimeCount = 0, earlyCount = 0, pendingCount = 0, lateCount = 0, missingCount = 0;
     slots.forEach(slot => {
       if (slot.status === 'ON_TIME') onTimeCount++;
@@ -3399,6 +3477,9 @@ WIDGET_HTML = """<!DOCTYPE html>
     } else if (pendingCount > 0 && !isOfflineMode) {
       badgeEl.innerText = `${pendingCount} WAITING`;
       badgeEl.className = 'feed-status-badge badge-wait';
+    } else if (sanityFlags.length > 0 && !isOfflineMode) {
+      badgeEl.innerText = `⚠ ${sanityFlags.length} TYPO`;
+      badgeEl.className = 'feed-status-badge badge-sanity';
     } else if (earlyCount > 0) {
       badgeEl.innerText = `${earlyCount} EARLY`;
       badgeEl.className = 'feed-status-badge badge-early';
@@ -3413,6 +3494,7 @@ WIDGET_HTML = """<!DOCTYPE html>
         <div class="dd-stat-chips">
           <span class="dd-chip badge-on-time">${onTimeCount} OK</span>
           ${pendingCount > 0 ? `<span class="dd-chip badge-wait">${pendingCount} Wait</span>` : ''}
+          ${sanityFlags.length > 0 ? `<span class="dd-chip badge-sanity">⚠ ${sanityFlags.length} Typo</span>` : ''}
           <span class="dd-chip badge-early">${earlyCount} Early</span>
           <span class="dd-chip badge-late">${lateCount} Late</span>
           <span class="dd-chip badge-missing">${missingCount} Miss</span>
@@ -3423,6 +3505,26 @@ WIDGET_HTML = """<!DOCTYPE html>
 
     const feedEl = document.getElementById('drilldownFeed');
     let feedHtml = '';
+
+    sanityFlags.forEach(flag => {
+      const bltTag = [flag.bulletin_id, flag.seq_num ? `Seq ${flag.seq_num}` : ''].filter(Boolean).join(' · ') || 'AMSS GTS';
+      feedHtml += `
+        <div class="feed-card card-sanity">
+          <div class="feed-card-top">
+            <div class="feed-obs-time">
+              <span class="feed-hour-chip">⚠ ${escHtml(flag.label || 'SYN')}</span>
+              <span>Sanity Mistake (${escHtml(flag.header_timestamp || '')})</span>
+            </div>
+            <span class="feed-status-badge badge-sanity">EXCLUDED FROM SLA</span>
+          </div>
+          <div class="feed-meta-row" style="gap: 8px; align-items: flex-start;">
+            <span style="color:#FDE68A; font-weight:600;">${escHtml(flag.message)}</span>
+            <span style="color: var(--accent-sky); font-weight: 600; white-space: nowrap; flex-shrink: 0;">${escHtml(bltTag)}</span>
+          </div>
+          <div class="feed-raw-text">${escHtml(flag.raw_text)}</div>
+        </div>
+      `;
+    });
 
     // Reverse chronological order: 21Z -> 18Z -> 15Z -> 12Z -> 09Z -> 06Z -> 03Z -> 00Z
     const reversedSlots = [...slots].reverse();

@@ -92,17 +92,17 @@ class GTSParser:
             parsed_blocks.append((b_idx, b_text, bulletin_id, originating_center, header_timestamp, bbb, rel_mins))
 
         # Flag blocks whose WMO timestamp sits >= 90m ahead of the median of the next 15 blocks
-        future_typo_indices = set()
+        future_typo_context: Dict[int, str] = {}
         for pos, item in enumerate(parsed_blocks):
             cur_mins = item[6]
             if cur_mins is None:
                 continue
-            after_mins = [x[6] for x in parsed_blocks[pos + 1: pos + 16] if x[6] is not None]
-            if len(after_mins) >= 5:
-                after_sorted = sorted(after_mins)
-                med = after_sorted[len(after_sorted) // 2]
-                if cur_mins - med >= 90:
-                    future_typo_indices.add(item[0])
+            after_items = [x for x in parsed_blocks[pos + 1: pos + 16] if x[6] is not None]
+            if len(after_items) >= 5:
+                after_sorted = sorted(after_items, key=lambda x: x[6])
+                med_item = after_sorted[len(after_sorted) // 2]
+                if cur_mins - med_item[6] >= 90:
+                    future_typo_context[item[0]] = med_item[4]
 
         for b_idx, b_text, bulletin_id, originating_center, header_timestamp, bbb, _ in parsed_blocks:
             total_bulletins += 1
@@ -110,7 +110,8 @@ class GTSParser:
             seq_num = m_seq.group(1) if m_seq else ""
             is_correction = bool(bbb and re.match(r'^(COR|AMD|CC[A-Z])$', bbb, re.IGNORECASE))
             mtype = cls.classify_bulletin_type(bulletin_id, b_text)
-            is_future_typo = b_idx in future_typo_indices
+            is_future_typo = b_idx in future_typo_context
+            stream_ctx_ts = future_typo_context.get(b_idx, "")
 
             # Check if this bulletin block contains an AAXX surface synop section
             if "AAXX" in b_text:
@@ -124,6 +125,7 @@ class GTSParser:
                     is_correction=is_correction,
                     block_index=b_idx,
                     is_future_typo=is_future_typo,
+                    stream_context_timestamp=stream_ctx_ts,
                     synops_by_station=synops_by_station,
                     activity_by_station=activity_by_station
                 )
@@ -159,6 +161,7 @@ class GTSParser:
         synops_by_station: Dict[str, List[Dict[str, Any]]],
         activity_by_station: Dict[str, List[Dict[str, Any]]],
         is_future_typo: bool = False,
+        stream_context_timestamp: str = "",
     ):
         """
         Isolates the AAXX section within the NNNN block, cuts off trailing non-AAXX sections,
@@ -242,6 +245,7 @@ class GTSParser:
                 "is_collective": is_collective,
                 "block_index": block_index,
                 "is_future_typo": is_future_typo,
+                "stream_context_timestamp": stream_context_timestamp,
                 "type": "SYNOP (Surface AAXX)"
             }
 
