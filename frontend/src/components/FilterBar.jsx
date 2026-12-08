@@ -48,6 +48,23 @@ export default function FilterBar({
         </button>
 
         <button
+          onClick={() => onSelectSeverity('sky')}
+          className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-all duration-150 flex items-center gap-1 ${
+            selectedSeverity === 'sky'
+              ? 'bg-sky-500 text-white shadow-sm'
+              : 'text-sky-700 dark:text-sky-400 hover:bg-sky-50 dark:hover:bg-sky-950/40'
+          }`}
+        >
+          <span className="w-1.5 h-1.5 rounded-full bg-current"></span>
+          Pending Grace
+          <span className={`ml-1 px-1.5 py-0.2 rounded-full text-[10px] ${
+            selectedSeverity === 'sky' ? 'bg-white/20 text-white' : 'bg-sky-100 dark:bg-sky-950/60 text-sky-800 dark:text-sky-300'
+          }`}>
+            {counts.sky || 0}
+          </span>
+        </button>
+
+        <button
           onClick={() => onSelectSeverity('green')}
           className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-all duration-150 flex items-center gap-1 ${
             selectedSeverity === 'green'

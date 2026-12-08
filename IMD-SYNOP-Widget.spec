@@ -5,7 +5,7 @@ a = Analysis(
     ['widget.py'],
     pathex=['backend'],
     binaries=[],
-    datas=[('backend', 'backend'), ('sendata_dump.txt', '.')],
+    datas=[('backend', 'backend'), ('sendata_dump.txt', '.'), ('streamlit_app.py', '.')],
     hiddenimports=['webview', 'clr', 'requests'],
     hookspath=[],
     hooksconfig={},

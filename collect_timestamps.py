@@ -20,7 +20,7 @@ if BACKEND_DIR not in sys.path:
 
 from fetcher import AMSSFetcher
 from gts_parser import GTSParser
-from sla_engine import SLAEngine, SYNOPTIC_HOURS
+from sla_engine import SLAEngine, SYNOPTIC_HOURS, resolve_slot_datetime
 
 CONFIG_PATH = os.path.join(BACKEND_DIR, "stations_config.json")
 OUTPUT_PATH = os.path.join(BASE_DIR, "shared_timestamps.json")
@@ -40,32 +40,21 @@ def load_json(path: str, default: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def closest_slot_dt(now_utc: datetime, hour_str: str) -> datetime:
-    hour_int = int(hour_str[:2])
-    candidates = []
-    for offset in (-1, 0, 1):
-        d = (now_utc + timedelta(days=offset)).date()
-        candidates.append(datetime(d.year, d.month, d.day, hour_int, 0, tzinfo=timezone.utc))
-    return min(candidates, key=lambda dt: abs((now_utc - dt).total_seconds()))
+    return resolve_slot_datetime(now_utc, hour_str)
 
 
-def main() -> int:
-    now_utc = datetime.now(timezone.utc)
-    stations_cfg = load_json(CONFIG_PATH, {"stations": []}).get("stations", [])
-    if not stations_cfg:
-        logger.error("No stations found in stations_config.json")
-        return 1
-
-    shared = load_json(OUTPUT_PATH, {"schema_version": 1, "updated_utc": "", "station_timestamps": {}})
-    timestamps: Dict[str, Dict[str, Any]] = dict(shared.get("station_timestamps", {}))
-
-    fetcher = AMSSFetcher()
-    try:
-        raw_text = fetcher.fetch_live_data()
-    except Exception as e:
-        logger.warning(f"AMSS live fetch failed: {e}")
-        return 0  # Do not fail workflow on transient AMSS outage
-
-    parsed = GTSParser.parse_bulletin_stream(raw_text)
+def collect_timestamps_from_stream(
+    raw_text: str,
+    stations_cfg: list[Dict[str, Any]],
+    timestamps: Dict[str, Dict[str, Any]],
+    now_utc: datetime,
+) -> tuple[bool, int]:
+    """
+    Parses raw GTS bulletin stream, evaluates stations at now_utc, and updates
+    timestamps in-place for newly observed valid SYNOP slots.
+    Returns (changed, added_count).
+    """
+    parsed = GTSParser.parse_bulletin_stream(raw_text, ref_utc=now_utc)
     changed = False
     added_count = 0
 
@@ -75,11 +64,20 @@ def main() -> int:
         eval_res = SLAEngine.evaluate_station_timeliness(st_cfg, st_synops, now_utc)
 
         for h in SYNOPTIC_HOURS:
-            slot = eval_res.get("slots", {}).get(h, {})
+            slot_dt = resolve_slot_datetime(now_utc, h)
+            if h == "0000" and slot_dt.date() > now_utc.date():
+                slot = eval_res.get("next_day_00z") or {}
+            else:
+                slot = eval_res.get("slots", {}).get(h, {})
+
             if not slot.get("received"):
                 continue
 
-            slot_dt = closest_slot_dt(now_utc, h)
+            earliest_rep = slot.get("earliest_report") or {}
+            obs_day = earliest_rep.get("observation_day")
+            if not obs_day or not str(obs_day).isdigit() or str(obs_day).zfill(2) != f"{slot_dt.day:02d}":
+                continue
+
             delta_mins = (now_utc - slot_dt).total_seconds() / 60.0
             if not (-45 <= delta_mins <= 120):
                 continue
@@ -92,6 +90,7 @@ def main() -> int:
                     "station_name": st_cfg.get("name", st_id),
                     "date_utc": date_str,
                     "hour": h,
+                    "header_timestamp": earliest_rep.get("header_timestamp", ""),
                     "first_seen_utc": now_utc.isoformat(),
                     "delta_minutes": round(delta_mins, 1),
                     "source": "github_actions_live",
@@ -112,6 +111,28 @@ def main() -> int:
         except Exception:
             del timestamps[k]
             changed = True
+
+    return changed, added_count
+
+
+def main() -> int:
+    now_utc = datetime.now(timezone.utc)
+    stations_cfg = load_json(CONFIG_PATH, {"stations": []}).get("stations", [])
+    if not stations_cfg:
+        logger.error("No stations found in stations_config.json")
+        return 1
+
+    shared = load_json(OUTPUT_PATH, {"schema_version": 1, "updated_utc": "", "station_timestamps": {}})
+    timestamps: Dict[str, Dict[str, Any]] = dict(shared.get("station_timestamps", {}))
+
+    fetcher = AMSSFetcher()
+    try:
+        raw_text = fetcher.fetch_live_data()
+    except Exception as e:
+        logger.warning(f"AMSS live fetch failed: {e}")
+        return 0  # Do not fail workflow on transient AMSS outage
+
+    changed, added_count = collect_timestamps_from_stream(raw_text, stations_cfg, timestamps, now_utc)
 
     if changed:
         payload = {

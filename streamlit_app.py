@@ -78,6 +78,16 @@ st.markdown(
         font-size: 0.75rem;
         display: inline-block;
     }
+    .badge-sky {
+        background-color: rgba(56, 189, 248, 0.15);
+        color: #38BDF8;
+        border: 1px solid rgba(56, 189, 248, 0.35);
+        border-radius: 9999px;
+        padding: 3px 10px;
+        font-weight: 600;
+        font-size: 0.75rem;
+        display: inline-block;
+    }
     .badge-red {
         background-color: rgba(239, 68, 68, 0.15);
         color: #EF4444;
@@ -108,6 +118,7 @@ st.markdown(
         margin: 2px;
     }
     .slot-green { background-color: #10B981; color: white; }
+    .slot-sky { background-color: #0EA5E9; color: white; }
     .slot-yellow { background-color: #F59E0B; color: white; }
     .slot-red { background-color: #EF4444; color: white; }
     .slot-gray { background-color: rgba(156, 163, 175, 0.25); color: #888; }
@@ -276,7 +287,7 @@ f_col1, f_col2, f_col3, f_col4 = st.columns([1.5, 1.2, 2.0, 0.8])
 with f_col1:
     status_tab = st.selectbox(
         "Filter by Status",
-        options=["All Stations", "🚨 Needs Attention Only", "✅ All Normal Only", "⚡ Early Only"],
+        options=["All Stations", "🚨 Needs Attention Only", "⏳ Pending Grace Only", "✅ All Normal Only", "⚡ Early Only"],
         index=0,
     )
 
@@ -304,6 +315,8 @@ filtered_stations = evaluated_stations
 
 if status_tab == "🚨 Needs Attention Only":
     filtered_stations = [s for s in filtered_stations if s["overall_severity"] == "red"]
+elif status_tab == "⏳ Pending Grace Only":
+    filtered_stations = [s for s in filtered_stations if s["overall_severity"] == "sky"]
 elif status_tab == "✅ All Normal Only":
     filtered_stations = [s for s in filtered_stations if s["overall_severity"] == "green"]
 elif status_tab == "⚡ Early Only":
@@ -319,7 +332,8 @@ if search_query:
     ]
 
 # Sort so stations needing attention appear at the very top
-filtered_stations.sort(key=lambda s: 0 if s["overall_severity"] == "red" else (1 if s["overall_severity"] == "yellow" else 2))
+_sev_rank = {"red": 0, "sky": 1, "yellow": 2, "green": 3}
+filtered_stations.sort(key=lambda s: _sev_rank.get(s["overall_severity"], 4))
 
 st.markdown(f"**Showing {len(filtered_stations)} of {total_monitored} Stations**")
 
@@ -337,12 +351,14 @@ for stn in filtered_stations:
     severity = stn["overall_severity"]
 
     # Border color matching severity
-    border_color = "#10B981" if severity == "green" else ("#F59E0B" if severity == "yellow" else "#EF4444")
-    badge_html = (
-        '<span class="badge-green">ALL NORMAL</span>' if severity == "green"
-        else ('<span class="badge-yellow">EARLY ONLY</span>' if severity == "yellow"
-        else f'<span class="badge-red">EXTREME ALERT ({stn["status_desc"]})</span>')
-    )
+    if severity == "green":
+        badge_html = '<span class="badge-green">ALL NORMAL</span>'
+    elif severity == "sky":
+        badge_html = f'<span class="badge-sky">PENDING GRACE ({stn["status_desc"]})</span>'
+    elif severity == "yellow":
+        badge_html = '<span class="badge-yellow">EARLY ONLY</span>'
+    else:
+        badge_html = f'<span class="badge-red">EXTREME ALERT ({stn["status_desc"]})</span>'
 
     with st.container():
         card_col_info, card_col_timeline = st.columns([1.5, 2.5])
@@ -376,6 +392,9 @@ for stn in filtered_stations:
                     delta = f"{slot.get('delta_minutes', 0):+.0f}m"
                     dup = f" ({slot.get('duplicate_badge')})" if slot.get("duplicate_count", 0) > 0 else ""
                     tooltip = f"{slot.get('badge_text')} {delta}{dup}"
+                elif status == "PENDING_GRACE":
+                    cls = "slot-sky"
+                    tooltip = slot.get("badge_text", "Pending Grace")
                 elif status in ("LATE", "VERY_LATE", "MISSING", "LATE_OVERDUE"):
                     cls = "slot-red"
                     tooltip = slot.get("badge_text", "Late")
@@ -399,6 +418,18 @@ for stn in filtered_stations:
 
         # Expandable Drawer for detailed report audit & duplicate inspector
         with st.expander(f"Inspect Station {stn_id} Details & Audit Trail"):
+            sanity_flags = stn.get("sanity_flags", [])
+            if sanity_flags:
+                st.warning(f"⚠️ **{len(sanity_flags)} Sanity / Header Flag(s) Excluded from SLA**")
+                for sflag in sanity_flags:
+                    st.markdown(
+                        f"- **[{sflag.get('type', 'FLAG')}]** `{sflag.get('label', '')}` "
+                        f"({sflag.get('bulletin_id', '')} Seq `{sflag.get('seq_num', '')}` Header `{sflag.get('header_timestamp', '')}`): "
+                        f"{sflag.get('message', '')}"
+                    )
+                    if sflag.get("raw_text"):
+                        st.code(sflag.get("raw_text", ""), language="text")
+
             tab_synop, tab_activity = st.tabs(["Surface SYNOP Reports (AAXX)", "All GTS Bulletins & Remarks"])
 
             with tab_synop:

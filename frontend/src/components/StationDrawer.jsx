@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   X, 
   CheckCircle2, 
@@ -11,7 +11,8 @@ import {
   Filter,
   RefreshCw,
   ChevronDown,
-  ChevronUp
+  ChevronUp,
+  AlertTriangle
 } from 'lucide-react';
 
 export default function StationDrawer({ station, onClose }) {
@@ -29,25 +30,42 @@ export default function StationDrawer({ station, onClose }) {
     }));
   };
 
+  const prevStationIdRef = useRef(null);
+
   useEffect(() => {
-    if (!station) return;
-    
+    const stationId = station?.station_id ?? null;
+    if (!stationId) {
+      prevStationIdRef.current = null;
+      return;
+    }
+
+    const isNewStation = prevStationIdRef.current !== stationId;
+    prevStationIdRef.current = stationId;
+    let cancelled = false;
+
     const fetchActivity = async () => {
-      setIsLoadingActivity(true);
+      if (isNewStation) {
+        setIsLoadingActivity(true);
+      }
       try {
-        const res = await fetch(`/api/station/${station.station_id}/activity`);
-        if (res.ok) {
+        const res = await fetch(`/api/station/${stationId}/activity`);
+        if (res.ok && !cancelled) {
           const data = await res.json();
           setActivityRecords(data.records || []);
         }
       } catch (err) {
         console.error("Failed to fetch activity log:", err);
       } finally {
-        setIsLoadingActivity(false);
+        if (isNewStation && !cancelled) {
+          setIsLoadingActivity(false);
+        }
       }
     };
 
     fetchActivity();
+    return () => {
+      cancelled = true;
+    };
   }, [station]);
 
   if (!station) return null;
@@ -66,8 +84,8 @@ export default function StationDrawer({ station, onClose }) {
 
   return (
     <div className="fixed inset-0 z-50 overflow-hidden bg-black/40 backdrop-blur-sm transition-opacity">
-      <div className="absolute inset-y-0 right-0 max-w-full flex pl-10">
-        <div className="w-screen max-w-2xl bg-white dark:bg-[#161618] border-l border-apple-gray-200 dark:border-white/10 shadow-2xl flex flex-col">
+      <div className="absolute inset-y-0 right-0 max-w-full flex pl-0 sm:pl-10">
+        <div className="w-full sm:w-screen max-w-2xl bg-white dark:bg-[#161618] border-l border-apple-gray-200 dark:border-white/10 shadow-2xl flex flex-col">
           
           {/* Drawer Header */}
           <div className="p-6 border-b border-apple-gray-200/80 dark:border-white/10 bg-white/80 dark:bg-[#161618]/90">
@@ -133,17 +151,50 @@ export default function StationDrawer({ station, onClose }) {
                   <span className="font-semibold text-apple-gray-700 dark:text-neutral-200">{station.status_desc}</span>
                 </div>
 
+                {station.sanity_flags?.length > 0 && (
+                  <div className="p-4 rounded-2xl border border-amber-300/80 dark:border-amber-700/70 bg-amber-50/70 dark:bg-amber-950/25 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-900 dark:text-amber-300">
+                        <AlertTriangle className="w-4 h-4" />
+                        Sanity Flags ({station.sanity_flags.length}) · Excluded from SLA
+                      </span>
+                    </div>
+                    <div className="space-y-2">
+                      {station.sanity_flags.map((flag, fIdx) => (
+                        <div key={fIdx} className="p-2.5 rounded-xl bg-white/90 dark:bg-neutral-900/70 border border-amber-200/80 dark:border-amber-800/50 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 mb-1">
+                            <span className="font-semibold text-amber-800 dark:text-amber-300">
+                              {flag.label} · {flag.type}
+                            </span>
+                            <span className="font-mono text-[10px] text-apple-gray-500 dark:text-neutral-400">
+                              {[flag.bulletin_id, flag.seq_num ? `Seq ${flag.seq_num}` : '', flag.header_timestamp].filter(Boolean).join(' • ')}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-amber-900/90 dark:text-amber-200/90 mb-1.5">{flag.message}</p>
+                          {flag.raw_text && (
+                            <pre className="font-mono text-[11px] text-apple-gray-800 dark:text-neutral-200 bg-apple-gray-50 dark:bg-neutral-950 p-2 rounded-lg overflow-x-auto border border-apple-gray-200/60 dark:border-white/5">
+                              {flag.raw_text}
+                            </pre>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 {Object.entries(station.slots || {}).map(([hour, slot]) => (
                   <div 
                     key={hour}
                     className={`p-4 rounded-2xl border transition-all ${
                       slot.status === 'ON_TIME'
                         ? 'bg-emerald-50/40 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-800/40'
-                        : slot.status === 'EARLY'
-                          ? 'bg-amber-50/40 dark:bg-amber-950/20 border-amber-200 dark:border-amber-800/40'
-                          : slot.status === 'LATE' || slot.status === 'VERY_LATE' || slot.status === 'MISSING'
-                            ? 'bg-rose-50/50 dark:bg-rose-950/20 border-rose-300 dark:border-rose-800/50'
-                            : 'bg-white dark:bg-neutral-800/60 border-apple-gray-200 dark:border-white/5'
+                        : slot.status === 'PENDING_GRACE'
+                          ? 'bg-sky-50/50 dark:bg-sky-950/20 border-sky-200 dark:border-sky-800/50'
+                          : slot.status === 'EARLY'
+                            ? 'bg-amber-50/40 dark:bg-amber-950/20 border-amber-200 dark:border-amber-800/40'
+                            : slot.status === 'LATE' || slot.status === 'VERY_LATE' || slot.status === 'LATE_OVERDUE' || slot.status === 'MISSING'
+                              ? 'bg-rose-50/50 dark:bg-rose-950/20 border-rose-300 dark:border-rose-800/50'
+                              : 'bg-white dark:bg-neutral-800/60 border-apple-gray-200 dark:border-white/5'
                     }`}
                   >
                     <div className="flex items-center justify-between">
@@ -160,11 +211,13 @@ export default function StationDrawer({ station, onClose }) {
                       <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold ${
                         slot.severity === 'green'
                           ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300'
-                          : slot.severity === 'yellow'
-                            ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300'
-                            : slot.severity === 'red'
-                              ? 'bg-red-100 text-apple-red dark:bg-red-950/70 dark:text-red-300'
-                              : 'bg-apple-gray-100 text-apple-gray-500 dark:bg-neutral-700 dark:text-neutral-400'
+                          : slot.severity === 'sky'
+                            ? 'bg-sky-100 text-sky-800 dark:bg-sky-950/70 dark:text-sky-300'
+                            : slot.severity === 'yellow'
+                              ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300'
+                              : slot.severity === 'red'
+                                ? 'bg-red-100 text-apple-red dark:bg-red-950/70 dark:text-red-300'
+                                : 'bg-apple-gray-100 text-apple-gray-500 dark:bg-neutral-700 dark:text-neutral-400'
                       }`}>
                         {slot.badge_text}
                       </span>

@@ -97,7 +97,7 @@ export default function Header({
               <SlidersHorizontal className="w-3.5 h-3.5 text-apple-blue" />
               <span>Settings & Stations</span>
               <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-apple-blue/10 dark:bg-apple-blue/20 text-apple-blue font-mono font-bold">
-                {statusData?.total_stations_monitored || 16}
+                {statusData?.total_stations_monitored ?? 0}
               </span>
             </button>
           </div>

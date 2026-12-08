@@ -13,18 +13,23 @@ Features:
 from __future__ import annotations
 
 import os
+import re
 import sys
 import math
+import stat
 import time
 import json
 import base64
+import hashlib
 import socket
 import logging
+import tempfile
 import threading
 import subprocess
 import webbrowser
 import ctypes
 from ctypes import windll, wintypes
+from urllib.parse import urlparse
 if os.name == "nt":
     import winreg
 else:
@@ -53,6 +58,7 @@ from gts_parser import GTSParser
 from sla_engine import (
     SLAEngine,
     get_synoptic_window_status,
+    resolve_slot_datetime,
     SYNOPTIC_HOURS,
     HOUR_LABELS,
 )
@@ -74,6 +80,28 @@ def get_app_data_file(filename: str) -> str:
 
 def get_user_config_path() -> str:
     return get_app_data_file("stations_config.json")
+
+
+def _atomic_write_json(path: str, data: Any) -> None:
+    """Atomically persists JSON to disk using a same-directory temporary file and os.replace."""
+    parent_dir = os.path.dirname(os.path.abspath(path))
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+    tmp_path: Optional[str] = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=parent_dir or None)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 def get_dump_path() -> str:
@@ -109,10 +137,21 @@ DEFAULT_POLLING_SETTINGS = {
     "early_exit_on_complete": True,  # drop to idle as soon as all stations report
 }
 
+APP_VERSION = "1.2.0"
+GITHUB_REPO = "Aman6390/synop-sanity-checker"
+GITHUB_RELEASE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+SHARE_APP_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
+SHARE_APP_TEXT = (
+    "IMD SYNOP Monitor — Real-time WMO AAXX & SLA widget for Windows: "
+    f"{SHARE_APP_URL}"
+)
+
 DEFAULT_UI_SETTINGS = {
     "opacity": 88,
     "sound_enabled": True,
     "notify_new_synop": True,
+    "auto_check_updates": True,
+    "auto_install_updates": True,
     "is_pinned": True,
     "is_compact": False,
     "window_x": None,
@@ -135,101 +174,212 @@ class TimestampSyncManager:
     Records exact UTC first-seen timestamps when SYNOPs appear on AMSS,
     merges with a shared public JSON feed, and optionally publishes updates
     so all users of the software share past arrival timings.
+
+    Note: If `publish_token` is configured, it is persisted locally in `sync_config.json`
+    in plaintext with restrictive file permissions (0600 on POSIX); avoid sharing that file.
     """
+
+    MAX_REMOTE_BYTES = 2 * 1024 * 1024  # 2 MB cap on remote sync JSON payload
+
+    @staticmethod
+    def _is_https_url(url: Any) -> bool:
+        return isinstance(url, str) and url.strip().lower().startswith("https://")
+
+    @staticmethod
+    def _is_valid_sync_entry(key: Any, entry: Any) -> bool:
+        if not isinstance(key, str) or not key.strip() or not isinstance(entry, dict):
+            return False
+        station_id = entry.get("station_id")
+        if not isinstance(station_id, str) or not re.fullmatch(r"\d{4,6}", station_id.strip()):
+            return False
+        hour = entry.get("hour")
+        if not isinstance(hour, str) or hour not in SYNOPTIC_HOURS:
+            return False
+        first_seen = entry.get("first_seen_utc")
+        if not isinstance(first_seen, str) or not first_seen.strip():
+            return False
+        try:
+            datetime.fromisoformat(first_seen)
+        except ValueError:
+            return False
+        return True
+
+    @classmethod
+    def _parse_limited_json(cls, resp: Any) -> Any:
+        headers = getattr(resp, "headers", None)
+        if headers is not None and hasattr(headers, "get"):
+            raw_len = headers.get("Content-Length") or headers.get("content-length")
+            if raw_len is not None and str(raw_len).strip().isdigit():
+                if int(str(raw_len).strip()) > cls.MAX_REMOTE_BYTES:
+                    raise ValueError(f"Remote sync response exceeds {cls.MAX_REMOTE_BYTES} byte limit")
+
+        if isinstance(resp, requests.Response):
+            chunks: List[bytes] = []
+            total = 0
+            for chunk in resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > cls.MAX_REMOTE_BYTES:
+                    raise ValueError(f"Remote sync response exceeds {cls.MAX_REMOTE_BYTES} byte limit")
+                chunks.append(chunk)
+            return json.loads(b"".join(chunks).decode("utf-8"))
+
+        raw_content = getattr(resp, "content", None)
+        if isinstance(raw_content, (bytes, bytearray)):
+            if len(raw_content) > cls.MAX_REMOTE_BYTES:
+                raise ValueError(f"Remote sync response exceeds {cls.MAX_REMOTE_BYTES} byte limit")
+            return json.loads(raw_content.decode("utf-8"))
+
+        raw_text = getattr(resp, "text", None)
+        if isinstance(raw_text, str):
+            if len(raw_text.encode("utf-8")) > cls.MAX_REMOTE_BYTES:
+                raise ValueError(f"Remote sync response exceeds {cls.MAX_REMOTE_BYTES} byte limit")
+            return json.loads(raw_text)
+
+        return resp.json()
 
     def __init__(self):
         self.cache_path = get_app_data_file("seen_timestamps.json")
         self.config_path = get_app_data_file("sync_config.json")
         self.timestamps: Dict[str, Dict[str, Any]] = {}
         self.last_remote_fetch: Optional[datetime] = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._cfg_lock = threading.RLock()
         self._load_cache()
 
     def load_config(self) -> Dict[str, Any]:
-        cfg = dict(DEFAULT_SYNC_CONFIG)
-        if os.path.exists(self.config_path):
-            try:
-                with open(self.config_path, "r", encoding="utf-8") as f:
-                    cfg.update(json.load(f))
-            except Exception as e:
-                logger.warning(f"Failed loading sync config: {e}")
-        return cfg
+        with self._cfg_lock:
+            cfg = dict(DEFAULT_SYNC_CONFIG)
+            if os.path.exists(self.config_path):
+                try:
+                    with open(self.config_path, "r", encoding="utf-8") as f:
+                        cfg.update(json.load(f))
+                except Exception as e:
+                    logger.warning(f"Failed loading sync config: {e}")
+            return cfg
 
     def save_config(self, new_cfg: Dict[str, Any]) -> Dict[str, Any]:
-        cfg = self.load_config()
-        for k in DEFAULT_SYNC_CONFIG:
-            if k in new_cfg:
-                cfg[k] = new_cfg[k]
-        try:
-            with open(self.config_path, "w", encoding="utf-8") as f:
-                json.dump(cfg, f, indent=2)
-        except Exception as e:
-            logger.error(f"Failed saving sync config: {e}")
-        return cfg
+        with self._cfg_lock:
+            cfg = self.load_config()
+            for url_key in ("read_url", "publish_url"):
+                if url_key in new_cfg:
+                    val = (new_cfg[url_key] or "").strip() if isinstance(new_cfg[url_key], str) else ""
+                    if val and not self._is_https_url(val):
+                        raise ValueError(f"{url_key} must start with https://")
+            for k in DEFAULT_SYNC_CONFIG:
+                if k in new_cfg:
+                    cfg[k] = new_cfg[k]
+            try:
+                _atomic_write_json(self.config_path, cfg)
+                try:
+                    os.chmod(self.config_path, stat.S_IRUSR | stat.S_IWUSR)
+                except OSError:
+                    pass
+                if (cfg.get("publish_token") or "").strip():
+                    logger.warning(
+                        "publish_token is stored in plaintext in %s; protect local user profile access.",
+                        os.path.basename(self.config_path),
+                    )
+            except Exception as e:
+                logger.error("Failed saving sync config: %s", type(e).__name__)
+            return cfg
 
     def _load_cache(self) -> None:
-        if os.path.exists(self.cache_path):
-            try:
-                with open(self.cache_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    self.timestamps = data.get("station_timestamps", {})
-            except Exception as e:
-                logger.warning(f"Failed loading timestamp cache: {e}")
+        with self._lock:
+            if os.path.exists(self.cache_path):
+                try:
+                    with open(self.cache_path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                        self.timestamps = dict(data.get("station_timestamps", {}))
+                except Exception as e:
+                    logger.warning(f"Failed loading timestamp cache: {e}")
 
     def _save_cache(self) -> None:
         try:
             payload = self.build_payload()
-            with open(self.cache_path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
+            _atomic_write_json(self.cache_path, payload)
         except Exception as e:
             logger.warning(f"Failed saving timestamp cache: {e}")
 
     def prune_old(self, now_utc: datetime) -> None:
         cutoff = now_utc - timedelta(hours=48)
-        to_del = []
-        for k, v in self.timestamps.items():
-            try:
-                dt = datetime.fromisoformat(v.get("first_seen_utc", ""))
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
-                if dt < cutoff:
+        with self._lock:
+            to_del = []
+            for k, v in self.timestamps.items():
+                try:
+                    dt = datetime.fromisoformat(v.get("first_seen_utc", ""))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    if dt < cutoff:
+                        to_del.append(k)
+                except Exception:
                     to_del.append(k)
-            except Exception:
-                to_del.append(k)
-        for k in to_del:
-            del self.timestamps[k]
+            for k in to_del:
+                del self.timestamps[k]
 
     def build_payload(self) -> Dict[str, Any]:
+        with self._lock:
+            ts_copy = {k: dict(v) for k, v in self.timestamps.items()}
         return {
             "schema_version": 1,
             "updated_utc": datetime.now(timezone.utc).isoformat(),
-            "station_timestamps": self.timestamps,
+            "station_timestamps": ts_copy,
         }
+
+    def get_recorded_count(self) -> int:
+        with self._lock:
+            return len(self.timestamps)
 
     def fetch_remote(self, force: bool = False) -> None:
         cfg = self.load_config()
-        if not cfg.get("enabled") or not cfg.get("read_url"):
+        url = (cfg.get("read_url") or "").strip() if isinstance(cfg.get("read_url"), str) else ""
+        if not cfg.get("enabled") or not url:
+            return
+        if not self._is_https_url(url):
+            logger.warning("Remote timestamp fetch skipped: read_url must use https://")
             return
         now_utc = datetime.now(timezone.utc)
         if not force and self.last_remote_fetch and (now_utc - self.last_remote_fetch).total_seconds() < 45:
             return
         try:
             cache_bust = int(now_utc.timestamp() // 30)
-            url = cfg["read_url"]
             sep = "&" if "?" in url else "?"
-            resp = requests.get(f"{url}{sep}t={cache_bust}", headers={"Cache-Control": "no-cache"}, timeout=4)
-            if resp.status_code == 200:
-                remote_data = resp.json()
-                remote_ts = remote_data.get("station_timestamps", {})
-                with self._lock:
-                    for k, v in remote_ts.items():
-                        if k not in self.timestamps:
-                            self.timestamps[k] = v
-                self.last_remote_fetch = now_utc
+            resp = requests.get(
+                f"{url}{sep}t={cache_bust}",
+                headers={"Cache-Control": "no-cache"},
+                timeout=4,
+                stream=True,
+            )
+            try:
+                if resp.status_code == 200:
+                    remote_data = self._parse_limited_json(resp)
+                    if not isinstance(remote_data, dict):
+                        raise ValueError("Remote sync JSON root must be an object")
+                    remote_ts = remote_data.get("station_timestamps")
+                    if not isinstance(remote_ts, dict):
+                        raise ValueError("Remote sync JSON missing station_timestamps object")
+                    with self._lock:
+                        for k, v in remote_ts.items():
+                            if self._is_valid_sync_entry(k, v) and k not in self.timestamps:
+                                self.timestamps[k] = dict(v)
+                    self.last_remote_fetch = now_utc
+            finally:
+                close_fn = getattr(resp, "close", None)
+                if callable(close_fn):
+                    close_fn()
         except Exception as e:
             logger.debug(f"Remote timestamp fetch skipped: {e}")
 
-    def record_if_live(self, station_id: str, date_str: str, hour: str, slot_time: datetime, now_utc: datetime) -> Optional[Dict[str, Any]]:
+    def record_if_live(
+        self,
+        station_id: str,
+        date_str: str,
+        hour: str,
+        slot_time: datetime,
+        now_utc: datetime,
+        header_timestamp: str = "",
+    ) -> Optional[Dict[str, Any]]:
         key = f"{station_id}_{date_str}_{hour}"
         with self._lock:
             if key in self.timestamps:
@@ -241,6 +391,7 @@ class TimestampSyncManager:
                     "station_id": str(station_id),
                     "date_utc": date_str,
                     "hour": hour,
+                    "header_timestamp": header_timestamp,
                     "first_seen_utc": now_utc.isoformat(),
                     "delta_minutes": round(delta_mins, 1),
                     "source": "amss_live_seen",
@@ -251,12 +402,17 @@ class TimestampSyncManager:
 
     def get_entry(self, station_id: str, date_str: str, hour: str) -> Optional[Dict[str, Any]]:
         key = f"{station_id}_{date_str}_{hour}"
-        return self.timestamps.get(key)
+        with self._lock:
+            entry = self.timestamps.get(key)
+            return dict(entry) if entry is not None else None
 
     def publish_async(self) -> None:
         cfg = self.load_config()
-        pub_url = (cfg.get("publish_url") or "").strip()
+        pub_url = (cfg.get("publish_url") or "").strip() if isinstance(cfg.get("publish_url"), str) else ""
         if not cfg.get("enabled") or not pub_url:
+            return
+        if not self._is_https_url(pub_url):
+            logger.warning("Timestamp publish skipped: publish_url must use https://")
             return
 
         def _worker():
@@ -298,9 +454,13 @@ class WidgetBackend:
         self.last_source: str = "Uninitialized"
         self.fetcher = AMSSFetcher()
         self.sync_mgr = TimestampSyncManager()
+        self.update_mgr = UpdateManager()
         self.polling_cfg_path = get_app_data_file("polling_settings.json")
         self.ui_cfg_path = get_app_data_file("ui_settings.json")
         self._ui_cfg_lock = threading.RLock()
+        self._poll_cfg_lock = threading.RLock()
+        self._stations_cfg_lock = threading.RLock()
+        self._fetch_lock = threading.Lock()
 
     def load_ui_settings(self) -> Dict[str, Any]:
         with self._ui_cfg_lock:
@@ -320,33 +480,33 @@ class WidgetBackend:
                 if k in updates:
                     cfg[k] = updates[k]
             try:
-                with open(self.ui_cfg_path, "w", encoding="utf-8") as f:
-                    json.dump(cfg, f, indent=2)
+                _atomic_write_json(self.ui_cfg_path, cfg)
             except Exception as e:
                 logger.error(f"Failed saving UI settings: {e}")
             return cfg
 
     def load_polling_settings(self) -> Dict[str, Any]:
-        cfg = dict(DEFAULT_POLLING_SETTINGS)
-        if os.path.exists(self.polling_cfg_path):
-            try:
-                with open(self.polling_cfg_path, "r", encoding="utf-8") as f:
-                    cfg.update(json.load(f))
-            except Exception as e:
-                logger.warning(f"Failed loading polling settings: {e}")
-        return cfg
+        with self._poll_cfg_lock:
+            cfg = dict(DEFAULT_POLLING_SETTINGS)
+            if os.path.exists(self.polling_cfg_path):
+                try:
+                    with open(self.polling_cfg_path, "r", encoding="utf-8") as f:
+                        cfg.update(json.load(f))
+                except Exception as e:
+                    logger.warning(f"Failed loading polling settings: {e}")
+            return cfg
 
     def save_polling_settings(self, new_cfg: Dict[str, Any]) -> Dict[str, Any]:
-        cfg = self.load_polling_settings()
-        for k in DEFAULT_POLLING_SETTINGS:
-            if k in new_cfg:
-                cfg[k] = new_cfg[k]
-        try:
-            with open(self.polling_cfg_path, "w", encoding="utf-8") as f:
-                json.dump(cfg, f, indent=2)
-        except Exception as e:
-            logger.error(f"Failed saving polling settings: {e}")
-        return cfg
+        with self._poll_cfg_lock:
+            cfg = self.load_polling_settings()
+            for k in DEFAULT_POLLING_SETTINGS:
+                if k in new_cfg:
+                    cfg[k] = new_cfg[k]
+            try:
+                _atomic_write_json(self.polling_cfg_path, cfg)
+            except Exception as e:
+                logger.error(f"Failed saving polling settings: {e}")
+            return cfg
 
     def compute_dynamic_window(
         self,
@@ -354,153 +514,91 @@ class WidgetBackend:
         settings: Dict[str, Any],
         evaluated_stations: List[Dict[str, Any]],
     ) -> Dict[str, Any]:
-        before_m = int(settings.get("window_before_mins", 15))
-        after_m = int(settings.get("window_after_mins", 30))
-        active_secs = max(15, int(settings.get("active_interval_secs", 60)))
-        idle_secs = max(60, int(settings.get("idle_interval_secs", 900)))
-        fixed_secs = max(15, int(settings.get("fixed_interval_secs", 60)))
-        mode = settings.get("mode", "dynamic")
-        early_exit = bool(settings.get("early_exit_on_complete", True))
+        return get_synoptic_window_status(
+            now_utc=now_utc,
+            window_before_mins=int(settings.get("window_before_mins", 15)),
+            window_after_mins=int(settings.get("window_after_mins", 30)),
+            active_interval_secs=int(settings.get("active_interval_secs", 60)),
+            idle_interval_secs=int(settings.get("idle_interval_secs", 900)),
+            fixed_interval_secs=int(settings.get("fixed_interval_secs", 60)),
+            mode=settings.get("mode", "dynamic"),
+            early_exit_on_complete=bool(settings.get("early_exit_on_complete", True)),
+            evaluated_stations=evaluated_stations,
+            short_cycle_labels=True,
+        )
 
-        synoptic_hours = [0, 3, 6, 9, 12, 15, 18, 21]
-        candidates = []
-        for day_offset in [-1, 0, 1]:
-            base_date = (now_utc + timedelta(days=day_offset)).date()
-            for h in synoptic_hours:
-                obs_dt = datetime(base_date.year, base_date.month, base_date.day, h, 0, tzinfo=timezone.utc)
-                w_start = obs_dt - timedelta(minutes=before_m)
-                w_end = obs_dt + timedelta(minutes=after_m)
-                candidates.append((obs_dt, w_start, w_end, f"{h:02d}00", f"{h:02d}Z"))
-
-        in_expectation = False
-        active_obs_dt: Optional[datetime] = None
-        active_cycle_str = ""
-        active_hour_key = ""
-        mins_left = 0
-
-        for obs_dt, w_start, w_end, h_key, h_lbl in candidates:
-            if w_start <= now_utc <= w_end:
-                in_expectation = True
-                active_obs_dt = obs_dt
-                active_cycle_str = h_lbl
-                active_hour_key = h_key
-                mins_left = max(0, int((w_end - now_utc).total_seconds() / 60))
-                break
-
-        # Next future expectation window (used to cap idle sleep so we wake up on time!)
-        future_windows = [c for c in candidates if c[1] > now_utc]
-        if future_windows:
-            _, next_start, _, _, next_label = min(future_windows, key=lambda x: x[1])
-            secs_to_next_start = max(1, int(math.ceil((next_start - now_utc).total_seconds())))
-            capped_idle_secs = min(idle_secs, secs_to_next_start)
-            next_start_iso = next_start.isoformat()
-            next_start_epoch = int(next_start.timestamp())
-        else:
-            next_label = "00Z"
-            capped_idle_secs = idle_secs
-            next_start_iso = ""
-            next_start_epoch = 0
-
-        # Check if all stations requiring the active hour have already reported for this cycle date
-        all_complete = False
-        if in_expectation and evaluated_stations and active_obs_dt is not None and active_obs_dt.date() == now_utc.date():
-            required_for_cycle = []
-            for st in evaluated_stations:
-                slot = next((sl for sl in st.get("slots", []) if sl.get("hour") == active_hour_key), None)
-                if slot and slot.get("status") != "NOT_SCHEDULED":
-                    required_for_cycle.append(slot.get("received", False))
-            if required_for_cycle and all(required_for_cycle):
-                all_complete = True
-
-        if mode == "fixed":
-            return {
-                "mode": "fixed",
-                "is_active": in_expectation,
-                "is_expectation_window": in_expectation,
-                "all_complete": all_complete,
-                "cycle": active_cycle_str or "Fixed",
-                "target_poll_seconds": fixed_secs,
-                "next_window_start_iso": next_start_iso,
-                "next_window_start_epoch": next_start_epoch,
-                "status_text": f"Fixed Poll ({fixed_secs}s)" + (f" · {active_cycle_str}" if in_expectation else ""),
-            }
-
-        if in_expectation:
-            if early_exit and all_complete:
-                return {
-                    "mode": "dynamic",
-                    "is_active": False,
-                    "is_expectation_window": False,
-                    "all_complete": True,
-                    "cycle": active_cycle_str,
-                    "target_poll_seconds": capped_idle_secs,
-                    "next_window_start_iso": next_start_iso,
-                    "next_window_start_epoch": next_start_epoch,
-                    "status_text": f"{active_cycle_str} Complete · Idle",
-                }
-            return {
-                "mode": "dynamic",
-                "is_active": True,
-                "is_expectation_window": True,
-                "all_complete": False,
-                "cycle": active_cycle_str,
-                "target_poll_seconds": active_secs,
-                "next_window_start_iso": next_start_iso,
-                "next_window_start_epoch": next_start_epoch,
-                "status_text": f"Expecting {active_cycle_str} ({mins_left}m left)",
-            }
-
-        return {
-            "mode": "dynamic",
-            "is_active": False,
-            "is_expectation_window": False,
-            "all_complete": False,
-            "cycle": next_label,
-            "target_poll_seconds": capped_idle_secs,
-            "next_window_start_iso": next_start_iso,
-            "next_window_start_epoch": next_start_epoch,
-            "status_text": f"Idle · Next {next_label}",
-        }
+    @staticmethod
+    def _reconcile_legacy_station_metadata(stations: List[Dict[str, Any]]) -> bool:
+        """
+        Migrates exact legacy station metadata values in-place while preserving
+        user-defined station order and custom station renames.
+        """
+        changed = False
+        for st in stations:
+            if not isinstance(st, dict):
+                continue
+            sid = str(st.get("id", ""))
+            if sid == "42046" and st.get("name") == "Banihal":
+                st["name"] = "Kukernag"
+                changed = True
+            if sid == "42034" and st.get("state") in ("Jammu and Kashmir", "Jammu & Kashmir"):
+                st["state"] = "Ladakh"
+                changed = True
+            if st.get("state") == "Jammu and Kashmir":
+                st["state"] = "Jammu & Kashmir"
+                changed = True
+        return changed
 
     def load_stations_config(self) -> List[Dict[str, Any]]:
-        target_path = CONFIG_PATH if os.path.exists(CONFIG_PATH) else DEFAULT_CONFIG_PATH
-        if os.path.exists(target_path):
-            try:
-                with open(target_path, "r", encoding="utf-8") as f:
-                    return json.load(f).get("stations", [])
-            except Exception as e:
-                logger.error(f"Error loading stations config from {target_path}: {e}")
-        if target_path != DEFAULT_CONFIG_PATH and os.path.exists(DEFAULT_CONFIG_PATH):
-            try:
-                with open(DEFAULT_CONFIG_PATH, "r", encoding="utf-8") as f:
-                    return json.load(f).get("stations", [])
-            except Exception as e:
-                logger.error(f"Error loading fallback stations config: {e}")
-        return []
+        with self._stations_cfg_lock:
+            user_path = get_user_config_path()
+            target_path = user_path if os.path.exists(user_path) else DEFAULT_CONFIG_PATH
+            if os.path.exists(target_path):
+                try:
+                    with open(target_path, "r", encoding="utf-8") as f:
+                        stations = json.load(f).get("stations", [])
+                    if target_path == user_path and self._reconcile_legacy_station_metadata(stations):
+                        try:
+                            _atomic_write_json(user_path, {"stations": stations})
+                        except Exception as save_err:
+                            logger.warning(f"Could not persist migrated stations config: {save_err}")
+                    return stations
+                except Exception as e:
+                    logger.error(f"Error loading stations config from {target_path}: {e}")
+            if target_path != DEFAULT_CONFIG_PATH and os.path.exists(DEFAULT_CONFIG_PATH):
+                try:
+                    with open(DEFAULT_CONFIG_PATH, "r", encoding="utf-8") as f:
+                        return json.load(f).get("stations", [])
+                except Exception as e:
+                    logger.error(f"Error loading fallback stations config: {e}")
+            return []
 
     def reorder_stations(self, new_order_ids: List[str]) -> bool:
-        stations = self.load_stations_config()
-        st_map = {str(s["id"]): s for s in stations}
-        reordered = []
-        for sid in new_order_ids:
-            sid_str = str(sid)
-            if sid_str in st_map:
-                reordered.append(st_map[sid_str])
-        for s in stations:
-            if s not in reordered:
-                reordered.append(s)
-        try:
-            target_path = get_user_config_path()
-            os.makedirs(os.path.dirname(target_path), exist_ok=True)
-            with open(target_path, "w", encoding="utf-8") as f:
-                json.dump({"stations": reordered}, f, indent=2)
-            logger.info(f"Successfully persisted reordered stations to {target_path}.")
-            return True
-        except Exception as e:
-            logger.error(f"Error saving reordered stations: {e}")
-            return False
+        with self._stations_cfg_lock:
+            stations = self.load_stations_config()
+            st_map = {str(s["id"]): s for s in stations}
+            reordered = []
+            for sid in new_order_ids:
+                sid_str = str(sid)
+                if sid_str in st_map:
+                    reordered.append(st_map[sid_str])
+            for s in stations:
+                if s not in reordered:
+                    reordered.append(s)
+            try:
+                target_path = get_user_config_path()
+                _atomic_write_json(target_path, {"stations": reordered})
+                logger.info(f"Successfully persisted reordered stations to {target_path}.")
+                return True
+            except Exception as e:
+                logger.error(f"Error saving reordered stations: {e}")
+                return False
 
     def fetch_and_evaluate(self) -> Dict[str, Any]:
+        with self._fetch_lock:
+            return self._fetch_and_evaluate_locked()
+
+    def _fetch_and_evaluate_locked(self) -> Dict[str, Any]:
         raw_text = None
         source = "AMSS Delhi Live"
         now_utc = datetime.now(timezone.utc)
@@ -521,11 +619,14 @@ class WidgetBackend:
                 "status_text": "Offline · Retrying 30s",
             }
             if self.cached_data and self.cached_data.get("stations"):
+                self.last_source = "Offline (Last Cached)"
                 offline_payload = dict(self.cached_data)
                 offline_payload.update({
                     "success": True,
                     "is_offline": True,
                     "source": "Offline (Last Cached)",
+                    "app_version": APP_VERSION,
+                    "share_url": SHARE_APP_URL,
                     "window_status": offline_ws,
                     "polling_settings": polling_settings,
                     "ui_settings": self.load_ui_settings(),
@@ -567,6 +668,7 @@ class WidgetBackend:
                     ],
                 })
 
+            self.last_source = "Offline (No Internet)"
             sync_cfg = self.sync_mgr.load_config()
             return {
                 "success": True,
@@ -580,7 +682,7 @@ class WidgetBackend:
                 "startup_enabled": is_startup_enabled(),
                 "sync_info": {
                     "enabled": sync_cfg.get("enabled", True),
-                    "recorded_count": len(self.sync_mgr.timestamps),
+                    "recorded_count": self.sync_mgr.get_recorded_count(),
                 },
                 "late_alerts": [],
                 "metrics": {"total_stations": len(stations), "on_time_slots": 0, "late_slots": 0, "missing_slots": 0, "early_slots": 0},
@@ -617,14 +719,37 @@ class WidgetBackend:
                     badge_text = slot.get("badge_text", "-")
                     is_received = slot.get("received", False)
 
-                    # Record or lookup shared first-seen timestamp
-                    slot_dt = now_utc.replace(hour=int(h[:2]), minute=0, second=0, microsecond=0)
+                    # Record or lookup shared first-seen timestamp using canonical resolve_slot_datetime
                     ts_entry = self.sync_mgr.get_entry(st_id, date_str, h)
-                    if is_received and source == "AMSS Delhi Live" and not ts_entry:
-                        recorded = self.sync_mgr.record_if_live(st_id, date_str, h, slot_dt, now_utc)
+                    slot_dt = resolve_slot_datetime(now_utc, h)
+                    live_date_str = slot_dt.strftime("%Y-%m-%d")
+                    live_slot = (
+                        (eval_res.get("next_day_00z") or {})
+                        if (h == "0000" and slot_dt.date() > now_utc.date())
+                        else slot
+                    )
+                    live_earliest = (live_slot.get("earliest_report") or {}) if live_slot else {}
+                    live_obs_day = live_earliest.get("observation_day")
+                    if (
+                        live_slot.get("received")
+                        and source == "AMSS Delhi Live"
+                        and live_obs_day
+                        and str(live_obs_day).isdigit()
+                        and str(live_obs_day).zfill(2) == f"{slot_dt.day:02d}"
+                        and not self.sync_mgr.get_entry(st_id, live_date_str, h)
+                    ):
+                        recorded = self.sync_mgr.record_if_live(
+                            st_id,
+                            live_date_str,
+                            h,
+                            slot_dt,
+                            now_utc,
+                            header_timestamp=live_earliest.get("header_timestamp", ""),
+                        )
                         if recorded:
-                            ts_entry = recorded
                             new_timestamps_recorded = True
+                            if live_date_str == date_str:
+                                ts_entry = recorded
 
                     first_seen_time = ""
                     first_seen_delta = None
@@ -636,8 +761,8 @@ class WidgetBackend:
                         except Exception:
                             pass
 
-                    # Capture late / missing alerts
-                    if slot_status in ("LATE", "VERY_LATE", "MISSING"):
+                    # Capture late / overdue / missing alerts
+                    if slot_status in ("LATE", "VERY_LATE", "LATE_OVERDUE", "MISSING"):
                         late_alerts.append({
                             "station_id": st_id,
                             "station_name": st_cfg.get("name", st_id),
@@ -651,11 +776,13 @@ class WidgetBackend:
                     for r in slot.get("reports", []):
                         reports_list.append({
                             "raw_text": r.get("raw_text", ""),
-                            "timestamp": r.get("timestamp_str", ""),
-                            "seq": r.get("bulletin_seq", ""),
-                            "origin": r.get("bulletin_origin", ""),
-                            "bulletin": r.get("bulletin_type", ""),
-                            "is_primary": r.get("is_primary", False)
+                            "timestamp": r.get("header_timestamp", ""),
+                            "seq": r.get("seq_num", ""),
+                            "origin": r.get("originating_center", ""),
+                            "bulletin": r.get("bulletin_id", ""),
+                            "is_primary": bool(r.get("is_primary", False)),
+                            "is_collective": bool(r.get("is_collective", False)),
+                            "is_correction": bool(r.get("is_correction", False)),
                         })
 
                     earliest_ht = (slot.get("earliest_report", {}) or {}).get("header_timestamp", "")
@@ -675,7 +802,7 @@ class WidgetBackend:
                         "filing_time": filing_time,
                         "first_seen_time": first_seen_time,
                         "first_seen_delta": first_seen_delta,
-                        "raw_synop": slot.get("authoritative_synop", {}).get("raw_text", "") or (slot.get("primary_report", {}) or {}).get("raw_text", ""),
+                        "raw_synop": (slot.get("primary_report") or {}).get("raw_text", ""),
                         "reports": reports_list
                     })
 
@@ -687,15 +814,31 @@ class WidgetBackend:
                 total_early += counts.get("early", 0)
                 total_sanity_flags += len(sanity_flags)
 
+                nd_meta = eval_res.get("next_day_00z")
+                nd_ui = None
+                if nd_meta and nd_meta.get("received"):
+                    nd_primary = nd_meta.get("primary_report") or {}
+                    nd_earliest = nd_meta.get("earliest_report") or {}
+                    nd_ht = nd_earliest.get("header_timestamp", "")
+                    nd_ui = {
+                        "date_utc": nd_meta.get("date_utc", ""),
+                        "delta_minutes": nd_meta.get("delta_minutes"),
+                        "filing_time": f"{nd_ht[2:4]}:{nd_ht[4:6]} UTC" if len(nd_ht) >= 6 else "",
+                        "raw_synop": nd_primary.get("raw_text", ""),
+                    }
+
                 evaluated_stations.append({
                     "id": st_id,
                     "name": st_cfg.get("name", st_id),
                     "state": st_cfg.get("state", ""),
                     "required_count": len(st_cfg.get("required_hours", SYNOPTIC_HOURS)),
                     "overall_status": eval_res.get("overall_status", "ALL_NORMAL"),
+                    "overall_severity": eval_res.get("overall_severity", "green"),
+                    "ui_priority": eval_res.get("ui_priority", "ok"),
                     "counts": counts,
                     "sanity_flags": sanity_flags,
                     "sanity_flag_count": len(sanity_flags),
+                    "next_day_00z": nd_ui,
                     "slots": slots_data,
                 })
 
@@ -714,6 +857,8 @@ class WidgetBackend:
                 "success": True,
                 "is_offline": False,
                 "source": source,
+                "app_version": APP_VERSION,
+                "share_url": SHARE_APP_URL,
                 "total_bulletins": parsed.get("total_bulletins", 0),
                 "last_fetch_iso": now_utc.isoformat(),
                 "window_status": window_status,
@@ -726,7 +871,7 @@ class WidgetBackend:
                     "publish_url": sync_cfg.get("publish_url", ""),
                     "has_token": bool(sync_cfg.get("publish_token")),
                     "auto_publish": sync_cfg.get("auto_publish", True),
-                    "recorded_count": len(self.sync_mgr.timestamps),
+                    "recorded_count": self.sync_mgr.get_recorded_count(),
                 },
                 "late_alerts": late_alerts,
                 "metrics": {
@@ -744,12 +889,638 @@ class WidgetBackend:
         return {
             "success": False,
             "source": source,
+            "app_version": APP_VERSION,
+            "share_url": SHARE_APP_URL,
             "error": "No bulletin data available.",
             "window_status": get_synoptic_window_status(),
             "late_alerts": [],
             "metrics": {"total_stations": 0, "on_time_slots": 0, "late_slots": 0, "missing_slots": 0, "early_slots": 0},
             "stations": [],
         }
+
+
+class UpdateManager:
+    """Checks GitHub Releases over HTTPS, verifies SHA-256, and performs safe atomic Windows EXE updates."""
+
+    MAX_RELEASE_JSON_BYTES = 512 * 1024
+    MAX_CHECKSUM_BYTES = 64 * 1024
+    MAX_BINARY_BYTES = 150 * 1024 * 1024
+    MIN_BINARY_BYTES = 1 * 1024 * 1024
+    CHECK_COOLDOWN_SECS = 2 * 3600
+    ALLOWED_HOSTS = {
+        "github.com",
+        "api.github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "github-releases.githubusercontent.com",
+    }
+
+    def __init__(self):
+        self.state_path = get_app_data_file("update_state.json")
+        self.updates_dir = get_app_data_file("updates")
+        self._lock = threading.RLock()
+        self.last_result: Optional[Dict[str, Any]] = None
+        self._staged_exe: str = ""
+        self._staged_sha256: str = ""
+        self._staged_size: int = 0
+
+    @staticmethod
+    def parse_version(tag: Any) -> tuple:
+        if not isinstance(tag, str):
+            return ()
+        cleaned = tag.strip().lstrip("vV")
+        if not cleaned:
+            return ()
+        core = re.split(r"[-+]", cleaned, maxsplit=1)[0]
+        parts = core.split(".")
+        nums = []
+        for p in parts:
+            if not p.isdigit():
+                return ()
+            nums.append(int(p))
+        while len(nums) < 3:
+            nums.append(0)
+        return tuple(nums)
+
+    @classmethod
+    def is_newer_version(cls, remote_tag: str, current_version: str = APP_VERSION) -> bool:
+        rem = cls.parse_version(remote_tag)
+        cur = cls.parse_version(current_version)
+        if not rem or not cur:
+            return False
+        return rem > cur
+
+    @classmethod
+    def is_allowed_https_url(cls, url: Any) -> bool:
+        if not isinstance(url, str):
+            return False
+        u = url.strip()
+        if not u.lower().startswith("https://"):
+            return False
+        try:
+            parsed = urlparse(u)
+        except Exception:
+            return False
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return False
+        return host in cls.ALLOWED_HOSTS or host.endswith(".githubusercontent.com")
+
+    @staticmethod
+    def extract_sha256_from_text(text: str, asset_name: str = "IMD-SYNOP-Widget.exe") -> str:
+        if not isinstance(text, str) or not text.strip():
+            return ""
+        lines = text.splitlines()
+        # Prefer explicit match mentioning the asset name
+        for line in lines:
+            if asset_name.lower() in line.lower():
+                m = re.search(r"\b([a-fA-F0-9]{64})\b", line)
+                if m:
+                    return m.group(1).lower()
+        # Fallback: sha256:<hex> or standalone 64-hex hash
+        m_pref = re.search(r"sha256\s*[:=]\s*([a-fA-F0-9]{64})\b", text, re.IGNORECASE)
+        if m_pref:
+            return m_pref.group(1).lower()
+        if len(lines) <= 2:
+            m_plain = re.search(r"\b([a-fA-F0-9]{64})\b", text)
+            if m_plain:
+                return m_plain.group(1).lower()
+        return ""
+
+    @classmethod
+    def _read_limited_bytes(cls, resp: Any, limit: int) -> bytes:
+        headers = getattr(resp, "headers", None)
+        if headers is not None and hasattr(headers, "get"):
+            raw_len = headers.get("Content-Length") or headers.get("content-length")
+            if raw_len is not None and str(raw_len).strip().isdigit():
+                if int(str(raw_len).strip()) > limit:
+                    raise ValueError(f"Response exceeds {limit} byte limit")
+        if hasattr(resp, "iter_content"):
+            chunks: List[bytes] = []
+            total = 0
+            for chunk in resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > limit:
+                    raise ValueError(f"Response exceeds {limit} byte limit")
+                chunks.append(chunk)
+            return b"".join(chunks)
+        raw_content = getattr(resp, "content", None)
+        if isinstance(raw_content, (bytes, bytearray)):
+            if len(raw_content) > limit:
+                raise ValueError(f"Response exceeds {limit} byte limit")
+            return bytes(raw_content)
+        raw_text = getattr(resp, "text", None)
+        if isinstance(raw_text, str):
+            raw_b = raw_text.encode("utf-8")
+            if len(raw_b) > limit:
+                raise ValueError(f"Response exceeds {limit} byte limit")
+            return raw_b
+        return b""
+
+    def _load_state(self) -> Dict[str, Any]:
+        if os.path.exists(self.state_path):
+            try:
+                with open(self.state_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    if isinstance(data, dict):
+                        return data
+            except Exception:
+                pass
+        return {}
+
+    def _save_state(self, state: Dict[str, Any]) -> None:
+        try:
+            _atomic_write_json(self.state_path, state)
+        except Exception as e:
+            logger.debug(f"Failed saving update state: {e}")
+
+    def _check_via_release_redirect(self, now_utc: datetime) -> Optional[Dict[str, Any]]:
+        """Rate-limit-free fallback using github.com/releases/latest 302 Location redirect."""
+        try:
+            resp = requests.get(
+                SHARE_APP_URL,
+                headers={"User-Agent": f"IMD-SYNOP-Widget/{APP_VERSION}"},
+                timeout=6,
+                allow_redirects=False,
+            )
+            try:
+                loc = str(getattr(resp, "headers", {}).get("Location") or getattr(resp, "headers", {}).get("location") or "").strip()
+                status_code = getattr(resp, "status_code", 0)
+            finally:
+                close_fn = getattr(resp, "close", None)
+                if callable(close_fn):
+                    close_fn()
+            if status_code not in (301, 302, 303, 307, 308) or "/releases/tag/" not in loc:
+                return None
+            tag_name = loc.rstrip("/").split("/releases/tag/")[-1].strip()
+            if not tag_name:
+                return None
+            latest_ver = tag_name.lstrip("vV") or APP_VERSION
+            is_newer = self.is_newer_version(tag_name, APP_VERSION)
+            download_url = f"https://github.com/{GITHUB_REPO}/releases/download/{tag_name}/IMD-SYNOP-Widget.exe"
+            expected_sha256 = ""
+            if is_newer:
+                cs_url = f"{download_url}.sha256"
+                try:
+                    cs_resp = requests.get(cs_url, headers={"User-Agent": f"IMD-SYNOP-Widget/{APP_VERSION}"}, timeout=5, stream=True)
+                    try:
+                        if cs_resp.status_code == 200:
+                            cs_text = self._read_limited_bytes(cs_resp, self.MAX_CHECKSUM_BYTES).decode("utf-8", errors="replace")
+                            expected_sha256 = self.extract_sha256_from_text(cs_text, "IMD-SYNOP-Widget.exe")
+                    finally:
+                        c_fn = getattr(cs_resp, "close", None)
+                        if callable(c_fn):
+                            c_fn()
+                except Exception:
+                    pass
+            res = {
+                "success": True,
+                "status": "update_available" if is_newer else "up_to_date",
+                "current_version": APP_VERSION,
+                "latest_version": latest_ver,
+                "tag_name": tag_name,
+                "update_available": is_newer,
+                "is_frozen": bool(getattr(sys, "frozen", False)),
+                "download_url": download_url,
+                "asset_name": "IMD-SYNOP-Widget.exe",
+                "asset_size": 0,
+                "expected_sha256": expected_sha256,
+                "release_url": f"https://github.com/{GITHUB_REPO}/releases/tag/{tag_name}",
+                "release_notes": "",
+                "checked_at_utc": now_utc.isoformat(),
+            }
+            self.last_result = dict(res)
+            self._save_state({"checked_at_utc": now_utc.isoformat(), "last_result": res})
+            return res
+        except Exception:
+            return None
+
+    def check_for_updates(self, force: bool = False) -> Dict[str, Any]:
+        with self._lock:
+            now_utc = datetime.now(timezone.utc)
+            state = self._load_state()
+            cached_res = state.get("last_result")
+            cached_etag = str(state.get("etag") or "").strip()
+            if not force:
+                last_ts = state.get("checked_at_utc")
+                if (
+                    isinstance(cached_res, dict)
+                    and cached_res.get("current_version") == APP_VERSION
+                    and isinstance(last_ts, str)
+                ):
+                    try:
+                        prev_dt = datetime.fromisoformat(last_ts)
+                        if prev_dt.tzinfo is None:
+                            prev_dt = prev_dt.replace(tzinfo=timezone.utc)
+                        if (now_utc - prev_dt).total_seconds() < self.CHECK_COOLDOWN_SECS:
+                            self.last_result = dict(cached_res)
+                            return dict(cached_res)
+                    except ValueError:
+                        pass
+
+            headers = {
+                "Accept": "application/vnd.github+json",
+                "User-Agent": f"IMD-SYNOP-Widget/{APP_VERSION}",
+            }
+            if cached_etag and isinstance(cached_res, dict) and cached_res.get("current_version") == APP_VERSION:
+                headers["If-None-Match"] = cached_etag
+
+            try:
+                resp = requests.get(
+                    GITHUB_RELEASE_API_URL,
+                    headers=headers,
+                    timeout=6,
+                    stream=True,
+                )
+            except Exception as e:
+                return {
+                    "success": False,
+                    "status": "error",
+                    "current_version": APP_VERSION,
+                    "update_available": False,
+                    "is_frozen": bool(getattr(sys, "frozen", False)),
+                    "release_url": SHARE_APP_URL,
+                    "error": f"Could not reach update server: {e}",
+                }
+
+            new_etag = ""
+            try:
+                resp_headers = getattr(resp, "headers", None)
+                if resp_headers is not None and hasattr(resp_headers, "get"):
+                    new_etag = str(resp_headers.get("ETag") or resp_headers.get("etag") or "").strip()
+
+                if resp.status_code == 304 and isinstance(cached_res, dict):
+                    refreshed = dict(cached_res)
+                    refreshed["checked_at_utc"] = now_utc.isoformat()
+                    refreshed["is_frozen"] = bool(getattr(sys, "frozen", False))
+                    self.last_result = dict(refreshed)
+                    self._save_state({
+                        "checked_at_utc": now_utc.isoformat(),
+                        "etag": cached_etag,
+                        "last_result": refreshed,
+                    })
+                    return refreshed
+
+                if resp.status_code in (403, 429):
+                    fallback_res = self._check_via_release_redirect(now_utc)
+                    if fallback_res is not None:
+                        return fallback_res
+
+                if resp.status_code == 404:
+                    res = {
+                        "success": True,
+                        "status": "no_releases",
+                        "current_version": APP_VERSION,
+                        "latest_version": APP_VERSION,
+                        "tag_name": f"v{APP_VERSION}",
+                        "update_available": False,
+                        "is_frozen": bool(getattr(sys, "frozen", False)),
+                        "download_url": "",
+                        "asset_name": "",
+                        "asset_size": 0,
+                        "expected_sha256": "",
+                        "release_url": SHARE_APP_URL,
+                        "release_notes": "",
+                        "checked_at_utc": now_utc.isoformat(),
+                    }
+                    self.last_result = dict(res)
+                    self._save_state({"checked_at_utc": now_utc.isoformat(), "etag": new_etag, "last_result": res})
+                    return res
+
+                if resp.status_code != 200:
+                    return {
+                        "success": False,
+                        "status": "error",
+                        "current_version": APP_VERSION,
+                        "update_available": False,
+                        "is_frozen": bool(getattr(sys, "frozen", False)),
+                        "release_url": SHARE_APP_URL,
+                        "error": f"Update check returned HTTP {resp.status_code}",
+                    }
+
+                raw_bytes = self._read_limited_bytes(resp, self.MAX_RELEASE_JSON_BYTES)
+                release = json.loads(raw_bytes.decode("utf-8"))
+            except Exception as e:
+                return {
+                    "success": False,
+                    "status": "error",
+                    "current_version": APP_VERSION,
+                    "update_available": False,
+                    "is_frozen": bool(getattr(sys, "frozen", False)),
+                    "release_url": SHARE_APP_URL,
+                    "error": f"Invalid release metadata: {e}",
+                }
+            finally:
+                close_fn = getattr(resp, "close", None)
+                if callable(close_fn):
+                    close_fn()
+
+            tag_name = str(release.get("tag_name") or "").strip()
+            latest_ver = tag_name.lstrip("vV") or APP_VERSION
+            release_html_url = str(release.get("html_url") or SHARE_APP_URL).strip()
+            if not self.is_allowed_https_url(release_html_url):
+                release_html_url = SHARE_APP_URL
+            release_notes = str(release.get("body") or "").strip()
+
+            assets = release.get("assets") if isinstance(release.get("assets"), list) else []
+            exe_asset = None
+            checksum_asset = None
+            for asset in assets:
+                if not isinstance(asset, dict):
+                    continue
+                name = str(asset.get("name") or "")
+                lower = name.lower()
+                if lower == "imd-synop-widget.exe" or (exe_asset is None and lower.endswith(".exe")):
+                    exe_asset = asset
+                elif lower.endswith(".sha256") or lower == "checksums.txt":
+                    checksum_asset = asset
+
+            download_url = ""
+            asset_name = ""
+            asset_size = 0
+            expected_sha256 = ""
+            if exe_asset is not None:
+                cand_url = str(exe_asset.get("browser_download_url") or "").strip()
+                if self.is_allowed_https_url(cand_url):
+                    download_url = cand_url
+                    asset_name = str(exe_asset.get("name") or "IMD-SYNOP-Widget.exe")
+                    asset_size = int(exe_asset.get("size") or 0)
+                digest_val = str(exe_asset.get("digest") or "").strip()
+                if digest_val.lower().startswith("sha256:"):
+                    cand_hex = digest_val.split(":", 1)[1].strip()
+                    if re.fullmatch(r"[a-fA-F0-9]{64}", cand_hex):
+                        expected_sha256 = cand_hex.lower()
+
+            if not expected_sha256 and checksum_asset is not None:
+                cs_url = str(checksum_asset.get("browser_download_url") or "").strip()
+                if self.is_allowed_https_url(cs_url):
+                    try:
+                        cs_resp = requests.get(cs_url, headers={"User-Agent": f"IMD-SYNOP-Widget/{APP_VERSION}"}, timeout=5, stream=True)
+                        try:
+                            if cs_resp.status_code == 200:
+                                cs_text = self._read_limited_bytes(cs_resp, self.MAX_CHECKSUM_BYTES).decode("utf-8", errors="replace")
+                                expected_sha256 = self.extract_sha256_from_text(cs_text, asset_name or "IMD-SYNOP-Widget.exe")
+                        finally:
+                            c_fn = getattr(cs_resp, "close", None)
+                            if callable(c_fn):
+                                c_fn()
+                    except Exception:
+                        pass
+
+            if not expected_sha256 and release_notes:
+                expected_sha256 = self.extract_sha256_from_text(release_notes, asset_name or "IMD-SYNOP-Widget.exe")
+
+            is_newer = self.is_newer_version(tag_name, APP_VERSION)
+            res = {
+                "success": True,
+                "status": "update_available" if is_newer else "up_to_date",
+                "current_version": APP_VERSION,
+                "latest_version": latest_ver,
+                "tag_name": tag_name,
+                "update_available": is_newer,
+                "is_frozen": bool(getattr(sys, "frozen", False)),
+                "download_url": download_url,
+                "asset_name": asset_name,
+                "asset_size": asset_size,
+                "expected_sha256": expected_sha256,
+                "release_url": release_html_url,
+                "release_notes": release_notes[:400],
+                "checked_at_utc": now_utc.isoformat(),
+            }
+            self.last_result = dict(res)
+            self._save_state({"checked_at_utc": now_utc.isoformat(), "etag": new_etag, "last_result": res})
+            return res
+
+    def _build_windows_updater_script(self, pid: int, staged_exe: str, target_exe: str) -> str:
+        backup_exe = f"{target_exe}.bak"
+        return (
+            "@echo off\r\n"
+            "setlocal\r\n"
+            f'set "PID={int(pid)}"\r\n'
+            f'set "SRC={staged_exe}"\r\n'
+            f'set "DST={target_exe}"\r\n'
+            f'set "BAK={backup_exe}"\r\n'
+            "for /L %%i in (1,1,30) do (\r\n"
+            '  tasklist /FI "PID eq %PID%" 2>NUL | find /I "%PID%" >NUL\r\n'
+            "  if errorlevel 1 goto apply\r\n"
+            "  timeout /t 1 /nobreak >NUL\r\n"
+            ")\r\n"
+            ":apply\r\n"
+            'if exist "%BAK%" del /F /Q "%BAK%" >NUL 2>&1\r\n'
+            'move /Y "%DST%" "%BAK%" >NUL 2>&1\r\n'
+            'move /Y "%SRC%" "%DST%" >NUL 2>&1\r\n'
+            "if errorlevel 1 (\r\n"
+            '  if exist "%BAK%" move /Y "%BAK%" "%DST%" >NUL 2>&1\r\n'
+            "  exit /b 1\r\n"
+            ")\r\n"
+            'if exist "%BAK%" del /F /Q "%BAK%" >NUL 2>&1\r\n'
+            'start "" "%DST%"\r\n'
+            'del /F /Q "%~f0" >NUL 2>&1\r\n'
+        )
+
+    def stage_update(self, download_url: str = "", expected_sha256: str = "") -> Dict[str, Any]:
+        """Downloads and verifies a Windows EXE update to disk without restarting yet."""
+        with self._lock:
+            is_frozen = bool(getattr(sys, "frozen", False))
+            last = self.last_result or {}
+            target_url = (download_url or last.get("download_url") or "").strip()
+            sha_expected = (expected_sha256 or last.get("expected_sha256") or "").strip().lower()
+            release_url = str(last.get("release_url") or SHARE_APP_URL)
+
+            if not is_frozen:
+                return {
+                    "success": False,
+                    "mode": "source",
+                    "status": "source_mode",
+                    "release_url": release_url,
+                    "error": "Running from Python source; update via git pull or download the release EXE.",
+                }
+
+            if os.name != "nt":
+                return {
+                    "success": False,
+                    "status": "unsupported_os",
+                    "release_url": release_url,
+                    "error": "Self-update is only supported on Windows EXE builds.",
+                }
+
+            if not self.is_allowed_https_url(target_url):
+                return {
+                    "success": False,
+                    "status": "invalid_url",
+                    "release_url": release_url,
+                    "error": "No valid HTTPS release asset URL found.",
+                }
+
+            os.makedirs(self.updates_dir, exist_ok=True)
+            staged_exe = os.path.abspath(os.path.join(self.updates_dir, "IMD-SYNOP-Widget.new.exe"))
+
+            # Reuse already-staged verified binary if SHA-256 matches
+            if sha_expected and os.path.exists(staged_exe):
+                try:
+                    h_existing = hashlib.sha256()
+                    sz_existing = 0
+                    hdr_existing = b""
+                    with open(staged_exe, "rb") as ef:
+                        while True:
+                            buf = ef.read(65536)
+                            if not buf:
+                                break
+                            if not hdr_existing:
+                                hdr_existing = buf[:2]
+                            sz_existing += len(buf)
+                            h_existing.update(buf)
+                    if sz_existing >= self.MIN_BINARY_BYTES and hdr_existing == b"MZ" and h_existing.hexdigest().lower() == sha_expected:
+                        self._staged_exe = staged_exe
+                        self._staged_sha256 = sha_expected
+                        self._staged_size = sz_existing
+                        return {
+                            "success": True,
+                            "status": "staged",
+                            "sha256": sha_expected,
+                            "size": sz_existing,
+                        }
+                except Exception:
+                    pass
+
+            if os.path.exists(staged_exe):
+                try:
+                    os.remove(staged_exe)
+                except OSError:
+                    pass
+
+            try:
+                resp = requests.get(
+                    target_url,
+                    headers={"User-Agent": f"IMD-SYNOP-Widget/{APP_VERSION}"},
+                    timeout=30,
+                    stream=True,
+                )
+            except Exception as e:
+                return {"success": False, "status": "download_failed", "error": f"Download failed: {e}"}
+
+            hasher = hashlib.sha256()
+            total_bytes = 0
+            first_chunk = b""
+            try:
+                if resp.status_code != 200:
+                    return {
+                        "success": False,
+                        "status": "download_failed",
+                        "error": f"Download returned HTTP {resp.status_code}",
+                    }
+                headers = getattr(resp, "headers", None)
+                if headers is not None and hasattr(headers, "get"):
+                    raw_len = headers.get("Content-Length") or headers.get("content-length")
+                    if raw_len is not None and str(raw_len).strip().isdigit():
+                        if int(str(raw_len).strip()) > self.MAX_BINARY_BYTES:
+                            return {"success": False, "status": "too_large", "error": "Update binary exceeds 150 MB safety cap."}
+
+                with open(staged_exe, "wb") as f:
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        if not first_chunk:
+                            first_chunk = chunk[:2]
+                        total_bytes += len(chunk)
+                        if total_bytes > self.MAX_BINARY_BYTES:
+                            raise ValueError("Update binary exceeds 150 MB safety cap")
+                        hasher.update(chunk)
+                        f.write(chunk)
+            except Exception as e:
+                if os.path.exists(staged_exe):
+                    try:
+                        os.remove(staged_exe)
+                    except OSError:
+                        pass
+                return {"success": False, "status": "download_failed", "error": str(e)}
+            finally:
+                close_fn = getattr(resp, "close", None)
+                if callable(close_fn):
+                    close_fn()
+
+            if total_bytes < self.MIN_BINARY_BYTES or first_chunk != b"MZ":
+                if os.path.exists(staged_exe):
+                    try:
+                        os.remove(staged_exe)
+                    except OSError:
+                        pass
+                return {
+                    "success": False,
+                    "status": "invalid_binary",
+                    "error": "Downloaded file is not a valid Windows executable.",
+                }
+
+            actual_sha256 = hasher.hexdigest().lower()
+            if sha_expected and actual_sha256 != sha_expected:
+                if os.path.exists(staged_exe):
+                    try:
+                        os.remove(staged_exe)
+                    except OSError:
+                        pass
+                return {
+                    "success": False,
+                    "status": "checksum_mismatch",
+                    "error": "SHA-256 verification failed; update aborted.",
+                }
+
+            self._staged_exe = staged_exe
+            self._staged_sha256 = actual_sha256
+            self._staged_size = total_bytes
+            return {
+                "success": True,
+                "status": "staged",
+                "sha256": actual_sha256,
+                "size": total_bytes,
+            }
+
+    def apply_staged_update(self) -> Dict[str, Any]:
+        """Swaps the verified staged EXE over the current executable and relaunches."""
+        with self._lock:
+            staged_exe = self._staged_exe or os.path.abspath(os.path.join(self.updates_dir, "IMD-SYNOP-Widget.new.exe"))
+            if not getattr(sys, "frozen", False) or os.name != "nt" or not os.path.exists(staged_exe):
+                return {"success": False, "status": "not_staged", "error": "No staged update ready."}
+
+            target_exe = os.path.abspath(sys.executable)
+            updater_cmd = os.path.abspath(os.path.join(self.updates_dir, "apply_update.cmd"))
+            script_text = self._build_windows_updater_script(os.getpid(), staged_exe, target_exe)
+            with open(updater_cmd, "w", encoding="utf-8") as f:
+                f.write(script_text)
+
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+            subprocess.Popen(
+                ["cmd.exe", "/c", updater_cmd],
+                cwd=self.updates_dir,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creation_flags,
+                close_fds=True,
+            )
+
+            def _exit_for_update():
+                global _widget_window
+                try:
+                    if _widget_window is not None:
+                        _widget_window.destroy()
+                except Exception:
+                    pass
+                os._exit(0)
+
+            threading.Timer(0.25, _exit_for_update).start()
+            return {
+                "success": True,
+                "status": "applying",
+                "sha256": self._staged_sha256,
+                "size": self._staged_size,
+            }
+
+    def download_and_apply_update(self, download_url: str = "", expected_sha256: str = "") -> Dict[str, Any]:
+        staged = self.stage_update(download_url=download_url, expected_sha256=expected_sha256)
+        if not staged.get("success"):
+            return staged
+        return self.apply_staged_update()
 
 
 backend_instance = WidgetBackend()
@@ -765,52 +1536,165 @@ SWP_ASYNCWINDOWPOS = 0x4000
 HWND_TOP = 0
 HWND_TOPMOST = -1
 HWND_NOTOPMOST = -2
-SW_MINIMIZE = 6
 SW_RESTORE = 9
 ERROR_ALREADY_EXISTS = 183
 WM_CLOSE = 0x0010
+WM_CANCELMODE = 0x001F
 WM_NCLBUTTONDOWN = 0x00A1
+WM_LBUTTONUP = 0x0202
 HTCAPTION = 2
+VK_LBUTTON = 0x01
 GWL_EXSTYLE = -20
 WS_EX_LAYERED = 0x00080000
 LWA_ALPHA = 0x00000002
 DWMWA_WINDOW_CORNER_PREFERENCE = 33
 DWMWA_BORDER_COLOR = 34
 DWMWCP_ROUND = 2
-DARK_BORDER_BGR = 0x002A170F  # #0F172A in COLORREF BGR
+DARK_BORDER_BGR = 0x001A1614  # #14161A in COLORREF BGR
+MONITOR_DEFAULTTONEAREST = 2
+MDT_EFFECTIVE_DPI = 0
 
-# Define 64-bit safe SetWindowPos signature so HWND_TOPMOST (-1) / HWND_NOTOPMOST (-2) work properly
-_SetWindowPos = windll.user32.SetWindowPos
-_SetWindowPos.argtypes = [
-    wintypes.HWND,
-    wintypes.HWND,
-    ctypes.c_int,
-    ctypes.c_int,
-    ctypes.c_int,
-    ctypes.c_int,
-    ctypes.c_uint,
-]
-_SetWindowPos.restype = wintypes.BOOL
+if os.name == "nt":
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _user32 = ctypes.WinDLL("user32", use_last_error=True)
+    _gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+    try:
+        _dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+    except Exception:
+        _dwmapi = None
+    try:
+        _shcore = ctypes.WinDLL("shcore", use_last_error=True)
+    except Exception:
+        _shcore = None
 
-_SendMessageW = windll.user32.SendMessageW
-_SendMessageW.argtypes = [wintypes.HWND, ctypes.c_uint, wintypes.WPARAM, wintypes.LPARAM]
-_SendMessageW.restype = ctypes.c_ssize_t
+    _CreateMutexW = _kernel32.CreateMutexW
+    _CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    _CreateMutexW.restype = wintypes.HANDLE
 
-_PostMessageW = windll.user32.PostMessageW
-_PostMessageW.argtypes = [wintypes.HWND, ctypes.c_uint, wintypes.WPARAM, wintypes.LPARAM]
-_PostMessageW.restype = wintypes.BOOL
+    _CloseHandle = _kernel32.CloseHandle
+    _CloseHandle.argtypes = [wintypes.HANDLE]
+    _CloseHandle.restype = wintypes.BOOL
 
-_CreateRoundRectRgn = windll.gdi32.CreateRoundRectRgn
-_CreateRoundRectRgn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
-_CreateRoundRectRgn.restype = wintypes.HRGN
+    _FindWindowW = _user32.FindWindowW
+    _FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    _FindWindowW.restype = wintypes.HWND
 
-_SetWindowRgn = windll.user32.SetWindowRgn
-_SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN, wintypes.BOOL]
-_SetWindowRgn.restype = ctypes.c_int
+    _ShowWindow = _user32.ShowWindow
+    _ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    _ShowWindow.restype = wintypes.BOOL
+
+    _SetForegroundWindow = _user32.SetForegroundWindow
+    _SetForegroundWindow.argtypes = [wintypes.HWND]
+    _SetForegroundWindow.restype = wintypes.BOOL
+
+    _GetWindowLongPtrW = _user32.GetWindowLongPtrW
+    _GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+    _GetWindowLongPtrW.restype = ctypes.c_ssize_t
+
+    _SetWindowLongPtrW = _user32.SetWindowLongPtrW
+    _SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+    _SetWindowLongPtrW.restype = ctypes.c_ssize_t
+
+    _SetLayeredWindowAttributes = _user32.SetLayeredWindowAttributes
+    _SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.COLORREF, ctypes.c_ubyte, wintypes.DWORD]
+    _SetLayeredWindowAttributes.restype = wintypes.BOOL
+
+    _GetDpiForWindow = _user32.GetDpiForWindow
+    _GetDpiForWindow.argtypes = [wintypes.HWND]
+    _GetDpiForWindow.restype = wintypes.UINT
+
+    _GetWindowRect = _user32.GetWindowRect
+    _GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    _GetWindowRect.restype = wintypes.BOOL
+
+    _MonitorFromPoint = _user32.MonitorFromPoint
+    _MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+    _MonitorFromPoint.restype = wintypes.HMONITOR
+
+    _ReleaseCapture = _user32.ReleaseCapture
+    _ReleaseCapture.argtypes = []
+    _ReleaseCapture.restype = wintypes.BOOL
+
+    _GetAsyncKeyState = _user32.GetAsyncKeyState
+    _GetAsyncKeyState.argtypes = [ctypes.c_int]
+    _GetAsyncKeyState.restype = ctypes.c_short
+
+    _GetCursorPos = _user32.GetCursorPos
+    _GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    _GetCursorPos.restype = wintypes.BOOL
+
+    _GetFocus = _user32.GetFocus
+    _GetFocus.argtypes = []
+    _GetFocus.restype = wintypes.HWND
+
+    _WindowFromPoint = _user32.WindowFromPoint
+    _WindowFromPoint.argtypes = [wintypes.POINT]
+    _WindowFromPoint.restype = wintypes.HWND
+
+    _SetWindowPos = _user32.SetWindowPos
+    _SetWindowPos.argtypes = [
+        wintypes.HWND,
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_uint,
+    ]
+    _SetWindowPos.restype = wintypes.BOOL
+
+    _SendMessageW = _user32.SendMessageW
+    _SendMessageW.argtypes = [wintypes.HWND, ctypes.c_uint, wintypes.WPARAM, wintypes.LPARAM]
+    _SendMessageW.restype = ctypes.c_ssize_t
+
+    _PostMessageW = _user32.PostMessageW
+    _PostMessageW.argtypes = [wintypes.HWND, ctypes.c_uint, wintypes.WPARAM, wintypes.LPARAM]
+    _PostMessageW.restype = wintypes.BOOL
+
+    _CreateRoundRectRgn = _gdi32.CreateRoundRectRgn
+    _CreateRoundRectRgn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    _CreateRoundRectRgn.restype = wintypes.HRGN
+
+    _DeleteObject = _gdi32.DeleteObject
+    _DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    _DeleteObject.restype = wintypes.BOOL
+
+    _SetWindowRgn = _user32.SetWindowRgn
+    _SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN, wintypes.BOOL]
+    _SetWindowRgn.restype = ctypes.c_int
+
+    if _dwmapi is not None:
+        _DwmSetWindowAttribute = _dwmapi.DwmSetWindowAttribute
+        _DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+        _DwmSetWindowAttribute.restype = ctypes.c_long
+    else:
+        _DwmSetWindowAttribute = None
+
+    if _shcore is not None:
+        _GetDpiForMonitor = _shcore.GetDpiForMonitor
+        _GetDpiForMonitor.argtypes = [
+            wintypes.HMONITOR,
+            ctypes.c_int,
+            ctypes.POINTER(wintypes.UINT),
+            ctypes.POINTER(wintypes.UINT),
+        ]
+        _GetDpiForMonitor.restype = ctypes.c_long
+    else:
+        _GetDpiForMonitor = None
+else:
+    _kernel32 = _user32 = _gdi32 = _dwmapi = _shcore = None
+    _CreateMutexW = _CloseHandle = _FindWindowW = _ShowWindow = _SetForegroundWindow = None
+    _GetWindowLongPtrW = _SetWindowLongPtrW = _SetLayeredWindowAttributes = None
+    _GetDpiForWindow = _GetWindowRect = _MonitorFromPoint = _ReleaseCapture = None
+    _GetAsyncKeyState = _GetCursorPos = _GetFocus = _WindowFromPoint = None
+    _SetWindowPos = _SendMessageW = _PostMessageW = _CreateRoundRectRgn = _DeleteObject = _SetWindowRgn = None
+    _DwmSetWindowAttribute = _GetDpiForMonitor = None
 
 _widget_window: Optional[webview.Window] = None
 _suppress_pos_save_until: float = 0.0
 _instance_mutex: Optional[int] = None
+_mode_lock = threading.RLock()
+_mode_transition_seq: int = 0
 
 
 STARTUP_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -858,6 +1742,34 @@ def set_startup_enabled(enabled: bool) -> bool:
         return False
 
 
+def get_dpi_scale_for_hwnd(hwnd: int) -> float:
+    """Returns the DPI scale factor for a Win32 HWND (defaults to 1.0)."""
+    if os.name == "nt" and hwnd and _GetDpiForWindow is not None:
+        try:
+            dpi = _GetDpiForWindow(wintypes.HWND(hwnd))
+            if dpi:
+                return dpi / 96.0
+        except Exception:
+            pass
+    return 1.0
+
+
+def get_dpi_scale_for_point(x_phys: int, y_phys: int, fallback_hwnd: int = 0) -> float:
+    """Queries effective monitor DPI scale at physical screen point (x_phys, y_phys)."""
+    if os.name == "nt" and _MonitorFromPoint is not None and _GetDpiForMonitor is not None:
+        try:
+            hmon = _MonitorFromPoint(wintypes.POINT(int(x_phys), int(y_phys)), MONITOR_DEFAULTTONEAREST)
+            if hmon:
+                dpi_x = wintypes.UINT(0)
+                dpi_y = wintypes.UINT(0)
+                hr = _GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, ctypes.byref(dpi_x), ctypes.byref(dpi_y))
+                if hr == 0 and dpi_x.value:
+                    return dpi_x.value / 96.0
+        except Exception:
+            pass
+    return get_dpi_scale_for_hwnd(fallback_hwnd)
+
+
 def get_widget_hwnd() -> int:
     """Retrieve Win32 HWND safely for asynchronous window operations."""
     global _widget_window
@@ -869,12 +1781,13 @@ def get_widget_hwnd() -> int:
                 return int(inst.Handle.ToInt64())
         except Exception:
             pass
-    try:
-        hwnd = windll.user32.FindWindowW(None, "IMD SYNOP SLA Widget")
-        if hwnd:
-            return hwnd
-    except Exception:
-        pass
+    if os.name == "nt" and _FindWindowW is not None:
+        try:
+            hwnd = _FindWindowW(None, "IMD SYNOP SLA Widget")
+            if hwnd:
+                return int(hwnd)
+        except Exception:
+            pass
     return 0
 
 
@@ -891,26 +1804,26 @@ def apply_window_chrome() -> None:
             if inst:
                 def _style_form():
                     try:
-                        inst.BackColor = Color.FromArgb(15, 23, 42)
+                        inst.BackColor = Color.FromArgb(20, 22, 26)
                     except Exception:
                         pass
                 inst.BeginInvoke(Action(_style_form))
         except Exception:
             pass
     hwnd = get_widget_hwnd()
-    if hwnd:
+    if hwnd and _DwmSetWindowAttribute is not None:
         try:
             corner_pref = ctypes.c_int(DWMWCP_ROUND)
-            windll.dwmapi.DwmSetWindowAttribute(
+            _DwmSetWindowAttribute(
                 wintypes.HWND(hwnd),
-                ctypes.c_uint(DWMWA_WINDOW_CORNER_PREFERENCE),
+                wintypes.DWORD(DWMWA_WINDOW_CORNER_PREFERENCE),
                 ctypes.byref(corner_pref),
                 ctypes.sizeof(corner_pref),
             )
-            border_col = ctypes.c_uint(DARK_BORDER_BGR)
-            windll.dwmapi.DwmSetWindowAttribute(
+            border_col = wintypes.DWORD(DARK_BORDER_BGR)
+            _DwmSetWindowAttribute(
                 wintypes.HWND(hwnd),
-                ctypes.c_uint(DWMWA_BORDER_COLOR),
+                wintypes.DWORD(DWMWA_BORDER_COLOR),
                 ctypes.byref(border_col),
                 ctypes.sizeof(border_col),
             )
@@ -920,7 +1833,7 @@ def apply_window_chrome() -> None:
 
 def apply_capsule_region(is_capsule: bool, width_phys: Optional[int] = None, height_phys: Optional[int] = None) -> None:
     """Clips the Win32 HWND into a true stadium/capsule shape when minimized, or restores full corners."""
-    if os.name != "nt":
+    if os.name != "nt" or _SetWindowRgn is None:
         return
     hwnd = get_widget_hwnd()
     if not hwnd:
@@ -929,15 +1842,16 @@ def apply_capsule_region(is_capsule: bool, width_phys: Optional[int] = None, hei
         if is_capsule:
             w_phys = width_phys or 0
             h_phys = height_phys or 0
-            if w_phys <= 0 or h_phys <= 0:
+            if (w_phys <= 0 or h_phys <= 0) and _GetWindowRect is not None:
                 rect = wintypes.RECT()
-                if windll.user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
+                if _GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
                     w_phys = max(1, rect.right - rect.left)
                     h_phys = max(1, rect.bottom - rect.top)
-            if w_phys > 0 and h_phys > 0:
+            if w_phys > 0 and h_phys > 0 and _CreateRoundRectRgn is not None:
                 hrgn = _CreateRoundRectRgn(0, 0, w_phys + 1, h_phys + 1, h_phys, h_phys)
                 if hrgn:
-                    _SetWindowRgn(wintypes.HWND(hwnd), hrgn, True)
+                    if _SetWindowRgn(wintypes.HWND(hwnd), hrgn, True) == 0 and _DeleteObject is not None:
+                        _DeleteObject(hrgn)
         else:
             _SetWindowRgn(wintypes.HWND(hwnd), None, True)
     except Exception as e:
@@ -950,7 +1864,17 @@ def get_mode_pos_keys(is_compact: bool) -> tuple[str, str]:
 
 
 def get_current_window_pos() -> Optional[tuple[int, int]]:
-    """Reads the current logical top-left position of the floating window."""
+    """Reads the current top-left position in physical screen pixels (Windows) or logical coords."""
+    if os.name == "nt" and _GetWindowRect is not None:
+        hwnd = get_widget_hwnd()
+        if hwnd:
+            try:
+                rect = wintypes.RECT()
+                if _GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
+                    if rect.left > -30000 and rect.top > -30000:
+                        return int(rect.left), int(rect.top)
+            except Exception:
+                pass
     if _widget_window:
         try:
             x, y = _widget_window.x, _widget_window.y
@@ -958,30 +1882,19 @@ def get_current_window_pos() -> Optional[tuple[int, int]]:
                 return int(round(x)), int(round(y))
         except Exception:
             pass
-    if os.name == "nt":
-        hwnd = get_widget_hwnd()
-        if hwnd:
-            try:
-                rect = wintypes.RECT()
-                if windll.user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
-                    dpi = windll.user32.GetDpiForWindow(wintypes.HWND(hwnd))
-                    scale = dpi / 96.0 if dpi else 1.0
-                    if rect.left > -30000 and rect.top > -30000:
-                        return int(round(rect.left / scale)), int(round(rect.top / scale))
-            except Exception:
-                pass
     return None
 
 
 def resolve_target_position(ui: Dict[str, Any], is_compact: bool, target_w: int, target_h: int) -> tuple[int, int]:
-    """Resolves and clamps saved (or default) window coordinates for compact vs full mode."""
+    """Resolves and clamps saved (or default) window coordinates in physical screen pixels."""
     screens = []
     try:
         for s in (webview.screens or []):
-            sx = int(getattr(s, "x", 0))
-            sy = int(getattr(s, "y", 0))
-            sw = int(getattr(s, "width", 1920))
-            sh = int(getattr(s, "height", 1080))
+            s_scale = float(getattr(s, "scale", 1.0) or 1.0) if os.name == "nt" else 1.0
+            sx = int(round(float(getattr(s, "x", 0)) * s_scale))
+            sy = int(round(float(getattr(s, "y", 0)) * s_scale))
+            sw = int(round(float(getattr(s, "width", 1920)) * s_scale))
+            sh = int(round(float(getattr(s, "height", 1080)) * s_scale))
             if sw > 0 and sh > 0:
                 screens.append((sx, sy, sw, sh))
     except Exception:
@@ -1002,8 +1915,11 @@ def resolve_target_position(ui: Dict[str, Any], is_compact: bool, target_w: int,
     if isinstance(saved_x, (int, float)) and isinstance(saved_y, (int, float)):
         raw_x = int(round(saved_x))
         raw_y = int(round(saved_y))
-        cx = raw_x + target_w / 2.0
-        cy = raw_y + target_h / 2.0
+        scale = get_dpi_scale_for_point(raw_x, raw_y, get_widget_hwnd()) if os.name == "nt" else 1.0
+        phys_w = max(1, int(round(target_w * scale)))
+        phys_h = max(1, int(round(target_h * scale)))
+        cx = raw_x + phys_w / 2.0
+        cy = raw_y + phys_h / 2.0
         best = screens[0]
         best_dist = float("inf")
         for sx, sy, sw, sh in screens:
@@ -1014,13 +1930,16 @@ def resolve_target_position(ui: Dict[str, Any], is_compact: bool, target_w: int,
                 best_dist = dist
                 best = (sx, sy, sw, sh)
         sx, sy, sw, sh = best
-        pos_x = max(sx, min(raw_x, sx + max(0, sw - target_w)))
-        pos_y = max(sy, min(raw_y, sy + max(0, sh - target_h)))
+        pos_x = max(sx, min(raw_x, sx + max(0, sw - phys_w)))
+        pos_y = max(sy, min(raw_y, sy + max(0, sh - phys_h)))
         return int(pos_x), int(pos_y)
 
     sx, sy, sw, sh = screens[0]
-    default_x = sx + max(20, sw - target_w - 24)
-    default_y = sy + max(20, sh - target_h - 54)
+    scale = get_dpi_scale_for_point(sx, sy, get_widget_hwnd()) if os.name == "nt" else 1.0
+    phys_w = max(1, int(round(target_w * scale)))
+    phys_h = max(1, int(round(target_h * scale)))
+    default_x = sx + max(20, sw - phys_w - 24)
+    default_y = sy + max(20, sh - phys_h - 54)
     return int(default_x), int(default_y)
 
 
@@ -1031,11 +1950,11 @@ def apply_window_geometry(
     target_x: Optional[int] = None,
     target_y: Optional[int] = None,
 ) -> bool:
-    """Moves/resizes the frameless WinForms window safely past default bounds and applies capsule clipping."""
+    """Moves/resizes window using physical screen coordinates (target_x, target_y) and DPI-scaled logical size."""
     global _suppress_pos_save_until
     if os.name != "nt":
         return False
-    _suppress_pos_save_until = time.monotonic() + 0.40
+    _suppress_pos_save_until = time.monotonic() + 0.50
     if _widget_window:
         try:
             import webview.platforms.winforms as wf
@@ -1045,21 +1964,17 @@ def apply_window_geometry(
             if inst:
                 def _apply_size():
                     global _suppress_pos_save_until
-                    _suppress_pos_save_until = time.monotonic() + 0.35
+                    _suppress_pos_save_until = time.monotonic() + 0.45
                     try:
                         hwnd = int(inst.Handle.ToInt64())
-                        try:
-                            dpi = windll.user32.GetDpiForWindow(wintypes.HWND(hwnd))
-                            scale = dpi / 96.0 if dpi else 1.0
-                        except Exception:
-                            scale = 1.0
-                        phys_w = max(1, int(round(target_w * scale)))
-                        phys_h = max(1, int(round(target_h * scale)))
                         inst.MinimumSize = Size(1, 1)
                         if target_x is not None and target_y is not None:
-                            phys_x = int(round(target_x * scale))
-                            phys_y = int(round(target_y * scale))
-                            inst.Location = Point(phys_x, phys_y)
+                            inst.Location = Point(int(target_x), int(target_y))
+                            scale = get_dpi_scale_for_point(int(target_x), int(target_y), hwnd)
+                        else:
+                            scale = get_dpi_scale_for_hwnd(hwnd)
+                        phys_w = max(1, int(round(target_w * scale)))
+                        phys_h = max(1, int(round(target_h * scale)))
                         inst.Size = Size(phys_w, phys_h)
                         apply_capsule_region(is_capsule, phys_w, phys_h)
                     except Exception as ex:
@@ -1071,16 +1986,20 @@ def apply_window_geometry(
             logger.warning(f"WinForms BeginInvoke resize fallback: {e}")
 
     hwnd = get_widget_hwnd()
-    if hwnd:
+    if hwnd and _SetWindowPos is not None:
         try:
             flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
             if target_x is None or target_y is None:
                 flags |= SWP_NOMOVE
                 tx, ty = 0, 0
+                scale = get_dpi_scale_for_hwnd(hwnd)
             else:
                 tx, ty = int(target_x), int(target_y)
-            _SetWindowPos(wintypes.HWND(hwnd), 0, tx, ty, target_w, target_h, flags)
-            apply_capsule_region(is_capsule, target_w, target_h)
+                scale = get_dpi_scale_for_point(tx, ty, hwnd)
+            phys_w = max(1, int(round(target_w * scale)))
+            phys_h = max(1, int(round(target_h * scale)))
+            _SetWindowPos(wintypes.HWND(hwnd), 0, tx, ty, phys_w, phys_h, flags)
+            apply_capsule_region(is_capsule, phys_w, phys_h)
             return True
         except Exception as ex:
             logger.warning(f"Win32 capsule resize error: {ex}")
@@ -1130,20 +2049,27 @@ def apply_topmost_state(topmost: bool, ensure_visible: bool = False) -> None:
             logger.warning(f"Win32 SetWindowPos error: {e}")
 
 
-def focus_existing_instance(ui: Dict[str, Any]) -> bool:
+def focus_existing_instance(ui: Dict[str, Any], find_timeout: float = 2.0) -> bool:
     """Prevents duplicate WebView2 lock launches and surfaces any already-running instance."""
     global _instance_mutex
-    if os.name != "nt":
+    if os.name != "nt" or _CreateMutexW is None:
         return False
     try:
-        windll.kernel32.SetLastError(0)
-        handle = windll.kernel32.CreateMutexW(None, False, "Local\\IMDSynopSLAWidgetSingleInstance")
-        last_err = windll.kernel32.GetLastError()
-        _instance_mutex = handle
+        ctypes.set_last_error(0)
+        handle = _CreateMutexW(None, False, "Local\\IMDSynopSLAWidgetSingleInstance")
+        last_err = ctypes.get_last_error()
         if last_err == ERROR_ALREADY_EXISTS:
-            hwnd = windll.user32.FindWindowW(None, "IMD SYNOP SLA Widget")
-            if hwnd:
-                windll.user32.ShowWindow(wintypes.HWND(hwnd), SW_RESTORE)
+            if handle and _CloseHandle is not None:
+                _CloseHandle(handle)
+            hwnd = 0
+            deadline = time.monotonic() + max(0.0, find_timeout)
+            while time.monotonic() < deadline and _FindWindowW is not None:
+                hwnd = _FindWindowW(None, "IMD SYNOP SLA Widget")
+                if hwnd:
+                    break
+                time.sleep(0.1)
+            if hwnd and _ShowWindow is not None and _SetWindowPos is not None and _SetForegroundWindow is not None:
+                _ShowWindow(wintypes.HWND(hwnd), SW_RESTORE)
                 want_top = bool(ui.get("is_compact") or ui.get("is_pinned", True))
                 target = HWND_TOPMOST if want_top else HWND_TOP
                 _SetWindowPos(
@@ -1152,11 +2078,9 @@ def focus_existing_instance(ui: Dict[str, Any]) -> bool:
                     0, 0, 0, 0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
                 )
-                windll.user32.SetForegroundWindow(wintypes.HWND(hwnd))
-                return True
-            if handle:
-                windll.kernel32.CloseHandle(handle)
-                _instance_mutex = None
+                _SetForegroundWindow(wintypes.HWND(hwnd))
+            return True
+        _instance_mutex = handle
     except Exception as e:
         logger.debug(f"Single-instance mutex check skipped: {e}")
     return False
@@ -1216,34 +2140,6 @@ class WidgetAPI:
             logger.error(f"Error saving sync config: {e}")
             return json.dumps({"success": False, "error": str(e)})
 
-    def export_timestamps_json(self) -> str:
-        """Exports all recorded SYNOP arrival timestamps to shared_timestamps.json next to executable."""
-        try:
-            payload = backend_instance.sync_mgr.build_payload()
-            out_path = os.path.join(EXE_DIR, "shared_timestamps.json")
-            with open(out_path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
-            return json.dumps({
-                "success": True,
-                "path": out_path,
-                "count": len(payload.get("station_timestamps", {})),
-                "json_text": json.dumps(payload, indent=2),
-            })
-        except Exception as e:
-            logger.error(f"Error exporting timestamps JSON: {e}")
-            return json.dumps({"success": False, "error": str(e)})
-
-    def push_timestamps_now(self) -> str:
-        """Manually triggers publishing timestamps JSON to the configured publish URL."""
-        try:
-            cfg = backend_instance.sync_mgr.load_config()
-            if not (cfg.get("publish_url") or "").strip():
-                return json.dumps({"success": False, "error": "No Publish URL configured in Settings."})
-            backend_instance.sync_mgr.publish_async()
-            return json.dumps({"success": True})
-        except Exception as e:
-            return json.dumps({"success": False, "error": str(e)})
-
     def get_startup_status(self) -> bool:
         """Checks whether the widget is registered to start at Windows boot."""
         return is_startup_enabled()
@@ -1257,6 +2153,14 @@ class WidgetAPI:
         """Initiates smooth native Win32 dragging from any grab area."""
         global _suppress_pos_save_until
         _suppress_pos_save_until = 0.0
+
+        def _notify_drag_end() -> None:
+            if _widget_window is not None:
+                try:
+                    _widget_window.evaluate_js("window.__onNativeDragEnd && window.__onNativeDragEnd()")
+                except Exception:
+                    pass
+
         if _widget_window:
             try:
                 import webview.platforms.winforms as wf
@@ -1264,21 +2168,55 @@ class WidgetAPI:
                 inst = wf.BrowserView.instances.get(_widget_window.uid)
                 if inst:
                     def _do_drag():
+                        child_hwnd = 0
                         try:
+                            if _GetAsyncKeyState is not None and not (_GetAsyncKeyState(VK_LBUTTON) & 0x8000):
+                                return
                             hwnd = int(inst.Handle.ToInt64())
-                            windll.user32.ReleaseCapture()
-                            _SendMessageW(wintypes.HWND(hwnd), WM_NCLBUTTONDOWN, HTCAPTION, 0)
+                            lparam = 0
+                            if _GetCursorPos is not None:
+                                pt = wintypes.POINT()
+                                if _GetCursorPos(ctypes.byref(pt)):
+                                    lparam = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
+                                    if _WindowFromPoint is not None:
+                                        child_hwnd = int(_WindowFromPoint(pt) or 0)
+                            if not child_hwnd and _GetFocus is not None:
+                                child_hwnd = int(_GetFocus() or 0)
+                            if _ReleaseCapture is not None:
+                                _ReleaseCapture()
+                            _SendMessageW(wintypes.HWND(hwnd), WM_NCLBUTTONDOWN, HTCAPTION, lparam)
                         except Exception as ex:
                             logger.warning(f"Native drag failed: {ex}")
+                        finally:
+                            if _ReleaseCapture is not None:
+                                try:
+                                    _ReleaseCapture()
+                                except Exception:
+                                    pass
+                            if child_hwnd and _PostMessageW is not None:
+                                try:
+                                    _PostMessageW(wintypes.HWND(child_hwnd), WM_CANCELMODE, 0, 0)
+                                    _PostMessageW(wintypes.HWND(child_hwnd), WM_LBUTTONUP, 0, -1)
+                                except Exception:
+                                    pass
+                            threading.Thread(target=_notify_drag_end, daemon=True).start()
                     inst.BeginInvoke(Action(_do_drag))
                     return
             except Exception as e:
                 logger.warning(f"WinForms drag dispatch error: {e}")
         hwnd = get_widget_hwnd()
-        if hwnd:
+        if hwnd and _PostMessageW is not None:
             try:
-                windll.user32.ReleaseCapture()
-                _PostMessageW(wintypes.HWND(hwnd), WM_NCLBUTTONDOWN, HTCAPTION, 0)
+                if _GetAsyncKeyState is not None and not (_GetAsyncKeyState(VK_LBUTTON) & 0x8000):
+                    return
+                lparam = 0
+                if _GetCursorPos is not None:
+                    pt = wintypes.POINT()
+                    if _GetCursorPos(ctypes.byref(pt)):
+                        lparam = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
+                if _ReleaseCapture is not None:
+                    _ReleaseCapture()
+                _PostMessageW(wintypes.HWND(hwnd), WM_NCLBUTTONDOWN, HTCAPTION, lparam)
             except Exception:
                 pass
 
@@ -1287,16 +2225,16 @@ class WidgetAPI:
         pct = max(30, min(100, int(percent)))
         if persist:
             backend_instance.save_ui_settings({"opacity": pct})
-        if os.name != "nt":
+        if os.name != "nt" or _GetWindowLongPtrW is None or _SetWindowLongPtrW is None or _SetLayeredWindowAttributes is None:
             return
         try:
             alpha = int(round((pct / 100.0) * 255))
             hwnd = get_widget_hwnd()
             if hwnd:
-                style = windll.user32.GetWindowLongPtrW(wintypes.HWND(hwnd), GWL_EXSTYLE)
+                style = _GetWindowLongPtrW(wintypes.HWND(hwnd), GWL_EXSTYLE)
                 if not (style & WS_EX_LAYERED):
-                    windll.user32.SetWindowLongPtrW(wintypes.HWND(hwnd), GWL_EXSTYLE, style | WS_EX_LAYERED)
-                windll.user32.SetLayeredWindowAttributes(wintypes.HWND(hwnd), 0, alpha, LWA_ALPHA)
+                    _SetWindowLongPtrW(wintypes.HWND(hwnd), GWL_EXSTYLE, style | WS_EX_LAYERED)
+                _SetLayeredWindowAttributes(wintypes.HWND(hwnd), 0, alpha, LWA_ALPHA)
         except Exception as e:
             logger.debug(f"set_opacity skipped: {e}")
 
@@ -1322,25 +2260,29 @@ class WidgetAPI:
 
     def toggle_compact(self) -> bool:
         """Toggles between full 3x4 station box grid and floating pill/capsule mini-widget, preserving each mode's position."""
-        was_compact = self.is_compact
-        cur_pos = get_current_window_pos()
-        if cur_pos is not None:
-            xk_old, yk_old = get_mode_pos_keys(was_compact)
-            backend_instance.save_ui_settings({xk_old: cur_pos[0], yk_old: cur_pos[1]})
+        global _suppress_pos_save_until, _mode_transition_seq
+        with _mode_lock:
+            _mode_transition_seq += 1
+            _suppress_pos_save_until = time.monotonic() + 0.60
+            was_compact = self.is_compact
+            cur_pos = get_current_window_pos()
+            if cur_pos is not None:
+                xk_old, yk_old = get_mode_pos_keys(was_compact)
+                backend_instance.save_ui_settings({xk_old: cur_pos[0], yk_old: cur_pos[1]})
 
-        self.is_compact = not was_compact
-        ui = backend_instance.save_ui_settings({"is_compact": self.is_compact})
-        target_w = self.compact_width if self.is_compact else self.width
-        target_h = self.compact_height if self.is_compact else self.full_height
-        target_x, target_y = resolve_target_position(ui, self.is_compact, target_w, target_h)
+            self.is_compact = not was_compact
+            ui = backend_instance.save_ui_settings({"is_compact": self.is_compact})
+            target_w = self.compact_width if self.is_compact else self.width
+            target_h = self.compact_height if self.is_compact else self.full_height
+            target_x, target_y = resolve_target_position(ui, self.is_compact, target_w, target_h)
 
-        xk_new, yk_new = get_mode_pos_keys(self.is_compact)
-        if ui.get(xk_new) is None or ui.get(yk_new) is None:
-            backend_instance.save_ui_settings({xk_new: target_x, yk_new: target_y})
+            xk_new, yk_new = get_mode_pos_keys(self.is_compact)
+            if ui.get(xk_new) is None or ui.get(yk_new) is None:
+                backend_instance.save_ui_settings({xk_new: target_x, yk_new: target_y})
 
-        apply_window_geometry(target_w, target_h, self.is_compact, target_x=target_x, target_y=target_y)
-        apply_topmost_state(bool(self.is_compact or self.is_pinned), ensure_visible=True)
-        return self.is_compact
+            apply_window_geometry(target_w, target_h, self.is_compact, target_x=target_x, target_y=target_y)
+            apply_topmost_state(bool(self.is_compact or self.is_pinned), ensure_visible=True)
+            return self.is_compact
 
     def open_dashboard(self) -> str:
         """Opens the full Streamlit web dashboard in the user's default browser."""
@@ -1353,31 +2295,84 @@ class WidgetAPI:
             if not os.path.exists(app_script):
                 app_script = os.path.join(BASE_DIR, "streamlit_app.py")
 
-            if os.path.exists(app_script):
-                logger.info("Streamlit server not detected on port 8501. Launching in background...")
-                try:
-                    cmd = [py_exec, "-m", "streamlit", "run", app_script, "--server.port", str(streamlit_port), "--server.headless", "true"]
-                    subprocess.Popen(cmd, cwd=EXE_DIR, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-                except Exception as e:
-                    logger.warning(f"Could not launch streamlit subprocess: {e}")
+            if not os.path.exists(app_script):
+                msg = "Dashboard script (streamlit_app.py) not found."
+                logger.warning(msg)
+                return json.dumps({"success": False, "status": "missing_script", "error": msg})
+
+            logger.info("Streamlit server not detected on port 8501. Launching in background...")
+            try:
+                cmd = [py_exec, "-m", "streamlit", "run", app_script, "--server.port", str(streamlit_port), "--server.headless", "true"]
+                subprocess.Popen(cmd, cwd=EXE_DIR, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+            except Exception as e:
+                msg = f"Could not launch Streamlit dashboard: {e}"
+                logger.warning(msg)
+                return json.dumps({"success": False, "status": "launch_failed", "error": msg})
 
         webbrowser.open(url)
-        return "opened"
+        return json.dumps({"success": True, "status": "opened", "url": url})
 
-    def minimize(self) -> None:
-        hwnd = get_widget_hwnd()
-        if hwnd:
-            try:
-                threading.Thread(
-                    target=windll.user32.ShowWindow,
-                    args=(hwnd, SW_MINIMIZE),
-                    daemon=True,
-                ).start()
-            except Exception:
-                if _widget_window:
-                    _widget_window.minimize()
-        elif _widget_window:
-            _widget_window.minimize()
+    def check_for_updates(self, force: bool = False) -> str:
+        """Checks GitHub Releases for a newer widget version."""
+        return json.dumps(backend_instance.update_mgr.check_for_updates(force=bool(force)))
+
+    def install_update(self, download_url: str = "", expected_sha256: str = "") -> str:
+        """Downloads, SHA-256 verifies, and applies a Windows EXE OTA update."""
+        return json.dumps(
+            backend_instance.update_mgr.download_and_apply_update(
+                download_url=download_url,
+                expected_sha256=expected_sha256,
+            )
+        )
+
+    def stage_update(self, download_url: str = "", expected_sha256: str = "") -> str:
+        """Downloads and SHA-256 verifies an update in the background without restarting yet."""
+        return json.dumps(
+            backend_instance.update_mgr.stage_update(
+                download_url=download_url,
+                expected_sha256=expected_sha256,
+            )
+        )
+
+    def apply_staged_update(self) -> str:
+        """Applies a previously staged update and relaunches the widget."""
+        return json.dumps(backend_instance.update_mgr.apply_staged_update())
+
+    def set_auto_check_updates(self, enabled: bool) -> bool:
+        """Persists automatic startup & periodic update-check preference."""
+        val = bool(enabled)
+        backend_instance.save_ui_settings({"auto_check_updates": val})
+        return val
+
+    def set_auto_install_updates(self, enabled: bool) -> bool:
+        """Persists automatic background update-install preference."""
+        val = bool(enabled)
+        backend_instance.save_ui_settings({"auto_install_updates": val})
+        return val
+
+    def get_share_info(self) -> str:
+        """Returns share URL and invite message for sharing the app with friends."""
+        return json.dumps({
+            "version": APP_VERSION,
+            "url": SHARE_APP_URL,
+            "message": SHARE_APP_TEXT,
+        })
+
+    def open_external_url(self, url: str) -> str:
+        """Opens an allowlisted GitHub HTTPS URL in the default browser."""
+        cand = (url or "").strip()
+        if not cand:
+            cand = SHARE_APP_URL
+        if not UpdateManager.is_allowed_https_url(cand):
+            return json.dumps({"success": False, "error": "URL not permitted."})
+        try:
+            parsed = urlparse(cand)
+            if (parsed.hostname or "").lower() == "github.com" and not parsed.path.lower().startswith(f"/{GITHUB_REPO.lower()}"):
+                return json.dumps({"success": False, "error": "URL not permitted."})
+        except Exception:
+            return json.dumps({"success": False, "error": "Invalid URL."})
+        webbrowser.open(cand)
+        return json.dumps({"success": True, "url": cand})
 
     def close(self) -> None:
         global _widget_window
@@ -1396,9 +2391,11 @@ WIDGET_HTML = """<!DOCTYPE html>
 <title>IMD SYNOP SLA Widget</title>
 <style>
   :root {
+    color-scheme: dark;
     --bg-glass-alpha: 0.88;
-    --bg-glass: rgba(15, 23, 42, var(--bg-glass-alpha));
-    --border-glass: rgba(255, 255, 255, 0.12);
+    --bg-canvas: #14161A;
+    --bg-glass: rgba(20, 22, 26, var(--bg-glass-alpha));
+    --border-glass: rgba(255, 255, 255, 0.10);
     --text-primary: #F8FAFC;
     --text-secondary: #94A3B8;
     --text-muted: #64748B;
@@ -1418,17 +2415,19 @@ WIDGET_HTML = """<!DOCTYPE html>
   }
 
   body {
-    background: #0F172A;
+    background: #14161A;
     color: var(--text-primary);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
     overflow: hidden;
     height: 100vh;
     padding: 0;
+    -webkit-font-smoothing: antialiased;
   }
 
   .widget-card {
-    background: #0F172A;
-    border: 1px solid rgba(56, 189, 248, 0.18);
+    background: #14161A;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
     border-radius: 10px;
     height: 100%;
     display: flex;
@@ -1444,12 +2443,14 @@ WIDGET_HTML = """<!DOCTYPE html>
     align-items: center;
     justify-content: space-between;
     padding: 8px 10px 6px 10px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
     cursor: grab;
   }
 
-  .widget-header:active {
-    cursor: grabbing;
+  body.is-dragging .widget-header,
+  body.is-dragging .clock-section,
+  body.is-dragging .mini-status-bar {
+    cursor: grabbing !important;
   }
 
   .title-area {
@@ -1458,13 +2459,18 @@ WIDGET_HTML = """<!DOCTYPE html>
     gap: 6px;
   }
 
-  .title-icon { font-size: 1.05rem; }
+  .title-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: #94A3B8;
+  }
 
   .title-text {
-    font-size: 0.82rem;
+    font-size: 0.80rem;
     font-weight: 700;
     letter-spacing: -0.01em;
-    color: #FFFFFF;
+    color: #F8FAFC;
   }
 
   .pulse-dot {
@@ -1472,7 +2478,7 @@ WIDGET_HTML = """<!DOCTYPE html>
     height: 6px;
     border-radius: 50%;
     background-color: var(--accent-emerald);
-    box-shadow: 0 0 6px var(--accent-emerald);
+    box-shadow: 0 0 6px rgba(16, 185, 129, 0.7);
     animation: livePulse 2s infinite var(--spring-easing);
   }
 
@@ -1489,45 +2495,66 @@ WIDGET_HTML = """<!DOCTYPE html>
 
   .offline-banner {
     display: none;
-    background: linear-gradient(90deg, rgba(71, 85, 105, 0.55), rgba(51, 65, 85, 0.45));
-    border-bottom: 1px solid rgba(148, 163, 184, 0.35);
+    background: rgba(255, 255, 255, 0.05);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.10);
     padding: 4px 10px;
-    font-size: 0.66rem;
+    font-size: 0.65rem;
     font-weight: 600;
-    color: #E2E8F0;
+    color: #CBD5E1;
     cursor: pointer;
     align-items: center;
     justify-content: space-between;
+    gap: 6px;
   }
   .offline-banner.show {
     display: flex;
   }
 
+  .banner-lead {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .banner-lead > span {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
   .controls-area {
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 2px;
+  }
+
+  .controls-divider {
+    width: 1px;
+    height: 12px;
+    background: rgba(255, 255, 255, 0.10);
+    margin: 0 2px;
+    flex-shrink: 0;
   }
 
   .btn-control {
-    background: rgba(255, 255, 255, 0.08);
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: transparent;
+    border: 1px solid transparent;
     color: var(--text-secondary);
     border-radius: 6px;
-    width: 22px;
-    height: 22px;
+    width: 24px;
+    height: 24px;
     display: flex;
     align-items: center;
     justify-content: center;
-    font-size: 0.68rem;
     cursor: pointer;
-    transition: all 0.15s var(--spring-easing);
+    transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease, transform 0.12s var(--spring-easing);
   }
 
   .btn-control:hover {
-    background: rgba(255, 255, 255, 0.18);
-    color: #FFFFFF;
-    transform: scale(1.08);
+    background: rgba(255, 255, 255, 0.10);
+    color: #F8FAFC;
   }
 
   .btn-control:active {
@@ -1535,26 +2562,42 @@ WIDGET_HTML = """<!DOCTYPE html>
   }
 
   .btn-control.active {
-    background: rgba(56, 189, 248, 0.25);
+    background: rgba(56, 189, 248, 0.14);
     color: var(--accent-sky);
-    border-color: rgba(56, 189, 248, 0.4);
+    border-color: rgba(56, 189, 248, 0.25);
   }
 
   .btn-control.alert-on {
-    background: rgba(245, 158, 11, 0.25);
+    background: rgba(245, 158, 11, 0.14);
     color: var(--accent-amber);
-    border-color: rgba(245, 158, 11, 0.4);
+    border-color: rgba(245, 158, 11, 0.25);
   }
 
   .btn-control.close:hover {
-    background: rgba(239, 68, 68, 0.4);
-    color: #FFFFFF;
-    border-color: rgba(239, 68, 68, 0.6);
+    background: rgba(239, 68, 68, 0.22);
+    color: #FCA5A5;
+    border-color: rgba(239, 68, 68, 0.35);
   }
+
+  /* Icon state toggles inside header buttons */
+  #btnSound .icon-sound-on { display: none; }
+  #btnSound .icon-sound-off { display: block; }
+  #btnSound.alert-on .icon-sound-on { display: block; }
+  #btnSound.alert-on .icon-sound-off { display: none; }
+
+  #btnPin .icon-pin-on { display: none; }
+  #btnPin .icon-pin-off { display: block; }
+  #btnPin.active .icon-pin-on { display: block; }
+  #btnPin.active .icon-pin-off { display: none; }
+
+  #btnCompact .icon-expand { display: none; }
+  #btnCompact .icon-collapse { display: block; }
+  #btnCompact.compact-active .icon-expand { display: block; }
+  #btnCompact.compact-active .icon-collapse { display: none; }
 
   /* Live Clock & Scan Status Bar */
   .clock-section {
-    padding: 6px 10px 5px 10px;
+    padding: 5px 10px 5px 10px;
     background: rgba(255, 255, 255, 0.02);
     border-bottom: 1px solid rgba(255, 255, 255, 0.06);
     display: flex;
@@ -1563,11 +2606,24 @@ WIDGET_HTML = """<!DOCTYPE html>
   }
 
   .clock-utc {
-    font-family: "SF Mono", Monaco, "Cascadia Code", monospace;
-    font-size: 1.05rem;
+    font-family: "SF Mono", Monaco, "Cascadia Code", Consolas, monospace;
+    font-size: 1.02rem;
     font-weight: 700;
-    color: #FFFFFF;
+    color: #F8FAFC;
     letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .clock-utc .clock-hhmm {
+    font-weight: 700;
+    color: #F8FAFC;
+  }
+
+  .clock-utc .clock-ss {
+    font-size: 0.76em;
+    font-weight: 500;
+    color: var(--text-secondary);
+    margin-left: 1px;
   }
 
   .clock-right {
@@ -1577,19 +2633,21 @@ WIDGET_HTML = """<!DOCTYPE html>
   }
 
   .clock-ist {
-    font-size: 0.72rem;
+    font-size: 0.70rem;
     font-weight: 600;
     color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
   }
 
   .scan-pill {
     font-size: 0.60rem;
-    font-family: monospace;
-    color: var(--accent-sky);
-    background: rgba(56, 189, 248, 0.12);
-    padding: 1px 5px;
-    border-radius: 4px;
-    border: 1px solid rgba(56, 189, 248, 0.2);
+    font-family: "SF Mono", Monaco, "Cascadia Code", Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-secondary);
+    background: rgba(255, 255, 255, 0.06);
+    padding: 2px 6px;
+    border-radius: 5px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
     display: flex;
     align-items: center;
     gap: 4px;
@@ -1643,6 +2701,12 @@ WIDGET_HTML = """<!DOCTYPE html>
     padding: 3px 5px;
     font-size: 0.62rem;
     outline: none;
+    color-scheme: dark;
+  }
+
+  .setting-select option {
+    background: #1C1F24;
+    color: #F8FAFC;
   }
 
   .setting-select:focus, .setting-input:focus {
@@ -1653,25 +2717,27 @@ WIDGET_HTML = """<!DOCTYPE html>
     display: flex;
     align-items: center;
     justify-content: space-between;
-    font-size: 0.62rem;
+    font-size: 0.63rem;
     color: var(--text-secondary);
     margin-top: 6px;
     cursor: pointer;
+    gap: 8px;
   }
 
   /* Active Alert Banner */
   .alert-banner {
     display: none;
-    background: linear-gradient(90deg, rgba(239, 68, 68, 0.3), rgba(245, 158, 11, 0.25));
-    border-bottom: 1px solid rgba(239, 68, 68, 0.4);
+    background: linear-gradient(90deg, rgba(239, 68, 68, 0.24), rgba(245, 158, 11, 0.16));
+    border-bottom: 1px solid rgba(239, 68, 68, 0.35);
     padding: 4px 10px;
-    font-size: 0.68rem;
+    font-size: 0.67rem;
     font-weight: 600;
     color: #FECACA;
     cursor: pointer;
     align-items: center;
     justify-content: space-between;
-    animation: alertGlow 1.5s infinite alternate;
+    gap: 6px;
+    animation: alertGlow 1.8s infinite alternate;
   }
 
   .alert-banner.show {
@@ -1679,8 +2745,126 @@ WIDGET_HTML = """<!DOCTYPE html>
   }
 
   @keyframes alertGlow {
-    from { background-color: rgba(239, 68, 68, 0.2); }
-    to { background-color: rgba(239, 68, 68, 0.4); }
+    from { background-color: rgba(239, 68, 68, 0.16); }
+    to { background-color: rgba(239, 68, 68, 0.28); }
+  }
+
+  /* OTA Update Banner */
+  .update-banner {
+    display: none;
+    background: rgba(56, 189, 248, 0.10);
+    border-bottom: 1px solid rgba(56, 189, 248, 0.22);
+    padding: 4px 10px;
+    font-size: 0.65rem;
+    font-weight: 600;
+    color: #BAE6FD;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .update-banner.show {
+    display: flex;
+  }
+
+  .btn-update-cta {
+    background: rgba(56, 189, 248, 0.22);
+    border: 1px solid rgba(56, 189, 248, 0.42);
+    color: #E0F2FE;
+    border-radius: 5px;
+    padding: 1px 7px;
+    font-size: 0.61rem;
+    font-weight: 700;
+    cursor: pointer;
+    transition: background 0.15s ease;
+  }
+
+  .btn-update-cta:hover {
+    background: rgba(56, 189, 248, 0.34);
+  }
+
+  .btn-update-cta:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+
+  .btn-banner-dismiss {
+    background: transparent;
+    border: none;
+    color: rgba(186, 230, 253, 0.7);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 2px;
+    border-radius: 4px;
+  }
+
+  .btn-banner-dismiss:hover {
+    color: #FFFFFF;
+    background: rgba(255, 255, 255, 0.10);
+  }
+
+  .setting-action-row {
+    display: flex;
+    gap: 6px;
+    margin-top: 6px;
+  }
+
+  .setting-action-btn {
+    flex: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    color: #E2E8F0;
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-size: 0.62rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease;
+  }
+
+  .setting-action-btn:hover {
+    background: rgba(255, 255, 255, 0.12);
+    border-color: rgba(255, 255, 255, 0.20);
+    color: #FFFFFF;
+  }
+
+  .setting-action-btn:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+
+  .setting-action-btn.primary {
+    background: rgba(56, 189, 248, 0.16);
+    border-color: rgba(56, 189, 248, 0.36);
+    color: #BAE6FD;
+  }
+
+  .setting-action-btn.primary:hover:not(:disabled) {
+    background: rgba(56, 189, 248, 0.26);
+    border-color: rgba(56, 189, 248, 0.52);
+    color: #E0F2FE;
+  }
+
+  .share-url-pill {
+    margin-top: 5px;
+    background: rgba(0, 0, 0, 0.28);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 5px;
+    padding: 4px 6px;
+    font-family: "SF Mono", Monaco, Consolas, monospace;
+    font-size: 0.58rem;
+    color: #94A3B8;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    user-select: text;
+    -webkit-user-select: text;
   }
 
   /* Status Legend Header (replaces table column header for Box Grid) */
@@ -1688,8 +2872,8 @@ WIDGET_HTML = """<!DOCTYPE html>
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 5px 10px;
-    background: rgba(0, 0, 0, 0.22);
+    padding: 4px 10px;
+    background: rgba(255, 255, 255, 0.02);
     border-bottom: 1px solid rgba(255, 255, 255, 0.06);
     font-size: 0.58rem;
     font-weight: 600;
@@ -1700,7 +2884,7 @@ WIDGET_HTML = """<!DOCTYPE html>
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.04em;
-    color: #CBD5E1;
+    color: #94A3B8;
   }
 
   .legend-pills {
@@ -1714,23 +2898,23 @@ WIDGET_HTML = """<!DOCTYPE html>
     align-items: center;
     gap: 3px;
     font-size: 0.56rem;
-    color: #CBD5E1;
+    color: #94A3B8;
     white-space: nowrap;
   }
 
   .legend-dot {
-    width: 7px;
-    height: 7px;
+    width: 6px;
+    height: 6px;
     border-radius: 50%;
     display: inline-block;
   }
 
-  .dot-ok { background: #10B981; box-shadow: 0 0 5px rgba(16, 185, 129, 0.6); }
-  .dot-wait { background: #38BDF8; box-shadow: 0 0 5px rgba(56, 189, 248, 0.7); animation: waitDotPulse 1.5s ease-in-out infinite; }
-  .dot-early { background: #EAB308; box-shadow: 0 0 5px rgba(234, 179, 8, 0.6); }
-  .dot-sanity { background: #F59E0B; box-shadow: 0 0 5px rgba(245, 158, 11, 0.7); }
-  .dot-late { background: #F97316; box-shadow: 0 0 5px rgba(249, 115, 22, 0.6); }
-  .dot-missing { background: #EF4444; box-shadow: 0 0 5px rgba(239, 68, 68, 0.6); }
+  .dot-ok { background: #10B981; box-shadow: 0 0 4px rgba(16, 185, 129, 0.55); }
+  .dot-wait { background: #38BDF8; box-shadow: 0 0 5px rgba(56, 189, 248, 0.65); animation: waitDotPulse 1.5s ease-in-out infinite; }
+  .dot-early { background: #EAB308; box-shadow: 0 0 4px rgba(234, 179, 8, 0.55); }
+  .dot-sanity { background: #F59E0B; box-shadow: 0 0 4px rgba(245, 158, 11, 0.60); }
+  .dot-late { background: #F97316; box-shadow: 0 0 4px rgba(249, 115, 22, 0.55); }
+  .dot-missing { background: #EF4444; box-shadow: 0 0 4px rgba(239, 68, 68, 0.60); }
 
   /* View Container (Matrix, Drilldown, Settings) */
   .view-panel {
@@ -1756,17 +2940,16 @@ WIDGET_HTML = """<!DOCTYPE html>
     display: flex;
     flex-direction: column;
     justify-content: space-between;
-    padding: 6px 7px;
-    border-radius: 10px;
+    padding: 6px 8px;
+    border-radius: 9px;
     cursor: pointer;
     position: relative;
     overflow: hidden;
     transition: transform 0.16s var(--spring-easing), box-shadow 0.16s ease, border-color 0.16s ease, background 0.16s ease;
-    backdrop-filter: blur(8px);
   }
 
   .station-box:hover {
-    transform: translateY(-2px) scale(1.02);
+    transform: translateY(-1px);
     z-index: 2;
   }
 
@@ -1775,8 +2958,8 @@ WIDGET_HTML = """<!DOCTYPE html>
   }
 
   @keyframes waitBorderGlow {
-    0%, 100% { border-color: rgba(56, 189, 248, 0.42); }
-    50% { border-color: rgba(56, 189, 248, 0.92); }
+    0%, 100% { border-color: rgba(56, 189, 248, 0.36); }
+    50% { border-color: rgba(56, 189, 248, 0.78); }
   }
 
   @keyframes waitSweep {
@@ -1791,9 +2974,9 @@ WIDGET_HTML = """<!DOCTYPE html>
 
   /* Sky Cyan: Due & Waiting within 15m Grace Window */
   .station-box.box-wait {
-    background: linear-gradient(145deg, rgba(14, 165, 233, 0.22), rgba(15, 23, 42, 0.65));
-    border: 1px solid rgba(56, 189, 248, 0.62);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 2px 10px rgba(14, 165, 233, 0.18);
+    background: linear-gradient(145deg, rgba(14, 165, 233, 0.15), rgba(20, 22, 26, 0.55));
+    border: 1px solid rgba(56, 189, 248, 0.48);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 2px 8px rgba(14, 165, 233, 0.12);
     animation: waitBorderGlow 2.4s ease-in-out infinite;
   }
   .station-box.box-wait::after {
@@ -1801,129 +2984,140 @@ WIDGET_HTML = """<!DOCTYPE html>
     position: absolute;
     inset: 0;
     width: 55%;
-    background: linear-gradient(90deg, transparent, rgba(125, 211, 252, 0.16), transparent);
+    background: linear-gradient(90deg, transparent, rgba(125, 211, 252, 0.12), transparent);
     animation: waitSweep 3.2s ease-in-out infinite;
     pointer-events: none;
   }
   .station-box.box-wait:hover {
-    border-color: rgba(125, 211, 252, 0.95);
-    box-shadow: 0 4px 14px rgba(56, 189, 248, 0.32);
+    border-color: rgba(125, 211, 252, 0.85);
+    box-shadow: 0 4px 12px rgba(56, 189, 248, 0.22);
   }
 
-  /* Green: Everything OK */
+  /* Neutral Dark Glass: Everything OK (Quiet OK Tiles) */
   .station-box.box-ok {
-    background: linear-gradient(145deg, rgba(16, 185, 129, 0.24), rgba(5, 150, 105, 0.12));
-    border: 1px solid rgba(16, 185, 129, 0.52);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 2px 8px rgba(16, 185, 129, 0.12);
+    background: rgba(255, 255, 255, 0.045);
+    border: 1px solid rgba(255, 255, 255, 0.085);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07);
   }
   .station-box.box-ok:hover {
-    border-color: rgba(52, 211, 153, 0.85);
-    box-shadow: 0 4px 12px rgba(16, 185, 129, 0.28);
+    background: rgba(255, 255, 255, 0.068);
+    border-color: rgba(255, 255, 255, 0.18);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 4px 10px rgba(0, 0, 0, 0.25);
   }
 
-  /* Yellow: Early Synop */
+  /* Warm Amber Glass: Early Synop */
   .station-box.box-early {
-    background: linear-gradient(145deg, rgba(234, 179, 8, 0.26), rgba(161, 98, 7, 0.14));
-    border: 1px solid rgba(234, 179, 8, 0.65);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 2px 8px rgba(234, 179, 8, 0.15);
+    background: linear-gradient(145deg, rgba(234, 179, 8, 0.16), rgba(161, 98, 7, 0.07));
+    border: 1px solid rgba(234, 179, 8, 0.50);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 2px 8px rgba(234, 179, 8, 0.10);
   }
   .station-box.box-early:hover {
-    border-color: rgba(250, 204, 21, 0.9);
-    box-shadow: 0 4px 12px rgba(234, 179, 8, 0.30);
+    border-color: rgba(250, 204, 21, 0.82);
+    box-shadow: 0 4px 12px rgba(234, 179, 8, 0.20);
   }
 
-  /* Orange: Late Synop */
+  /* Burnt Orange Glass: Late Synop */
   .station-box.box-late {
-    background: linear-gradient(145deg, rgba(249, 115, 22, 0.28), rgba(194, 65, 12, 0.15));
-    border: 1px solid rgba(249, 115, 22, 0.70);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 2px 8px rgba(249, 115, 22, 0.18);
+    background: linear-gradient(145deg, rgba(249, 115, 22, 0.20), rgba(194, 65, 12, 0.09));
+    border: 1px solid rgba(249, 115, 22, 0.58);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 2px 8px rgba(249, 115, 22, 0.14);
   }
   .station-box.box-late:hover {
-    border-color: rgba(251, 146, 60, 0.95);
-    box-shadow: 0 4px 12px rgba(249, 115, 22, 0.35);
+    border-color: rgba(251, 146, 60, 0.88);
+    box-shadow: 0 4px 12px rgba(249, 115, 22, 0.26);
   }
 
-  /* Red: Missing Synop */
+  /* Deep Crimson Glass: Missing Synop */
   .station-box.box-missing {
-    background: linear-gradient(145deg, rgba(239, 68, 68, 0.30), rgba(185, 28, 28, 0.16));
-    border: 1px solid rgba(239, 68, 68, 0.75);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 2px 10px rgba(239, 68, 68, 0.22);
+    background: linear-gradient(145deg, rgba(239, 68, 68, 0.24), rgba(153, 27, 27, 0.12));
+    border: 1px solid rgba(239, 68, 68, 0.66);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 2px 10px rgba(239, 68, 68, 0.18);
   }
   .station-box.box-missing:hover {
-    border-color: rgba(248, 113, 113, 0.95);
-    box-shadow: 0 4px 14px rgba(239, 68, 68, 0.40);
+    border-color: rgba(248, 113, 113, 0.90);
+    box-shadow: 0 4px 14px rgba(239, 68, 68, 0.30);
   }
 
-  /* Slate: Offline (No Internet) */
+  /* Muted Neutral Slate: Offline (No Internet) */
   .station-box.box-offline {
-    background: linear-gradient(145deg, rgba(71, 85, 105, 0.24), rgba(30, 41, 59, 0.18));
-    border: 1px solid rgba(148, 163, 184, 0.30);
+    background: rgba(255, 255, 255, 0.025);
+    border: 1px solid rgba(255, 255, 255, 0.06);
     box-shadow: none;
+    opacity: 0.78;
   }
 
-  /* Amber Accent: Sanity / Operator Header Mistake (e.g. 12Z sent at 03Z) */
+  /* Warm Amber Glass: Sanity / Operator Header Mistake */
   .station-box.box-sanity {
-    background: linear-gradient(145deg, rgba(16, 185, 129, 0.14), rgba(245, 158, 11, 0.16));
-    border: 1px solid rgba(245, 158, 11, 0.72);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 2px 10px rgba(245, 158, 11, 0.18);
+    background: linear-gradient(145deg, rgba(245, 158, 11, 0.18), rgba(180, 83, 9, 0.08));
+    border: 1px solid rgba(245, 158, 11, 0.56);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 2px 8px rgba(245, 158, 11, 0.12);
   }
   .station-box.box-sanity:hover {
-    border-color: rgba(251, 191, 36, 0.95);
-    box-shadow: 0 4px 12px rgba(245, 158, 11, 0.32);
+    border-color: rgba(251, 191, 36, 0.86);
+    box-shadow: 0 4px 12px rgba(245, 158, 11, 0.22);
   }
 
   .box-id-wrap {
     display: inline-flex;
     align-items: center;
-    gap: 3px;
+    gap: 4px;
     min-width: 0;
   }
 
   .box-sanity-pill {
-    font-size: 0.50rem;
-    font-weight: 800;
-    line-height: 1.1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     padding: 1px 3px;
     border-radius: 3px;
-    background: rgba(245, 158, 11, 0.32);
-    border: 1px solid rgba(251, 191, 36, 0.65);
+    background: rgba(245, 158, 11, 0.24);
+    border: 1px solid rgba(251, 191, 36, 0.55);
     color: #FDE68A;
+    line-height: 1;
   }
 
   .box-top {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 3px;
+    gap: 4px;
   }
 
   .box-id {
-    font-family: "SF Mono", Monaco, monospace;
-    font-size: 0.58rem;
-    font-weight: 700;
-    color: rgba(255, 255, 255, 0.85);
-    background: rgba(0, 0, 0, 0.26);
-    padding: 1px 4px;
-    border-radius: 4px;
+    font-family: "SF Mono", Monaco, "Cascadia Code", Consolas, monospace;
+    font-size: 0.64rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: #94A3B8;
     line-height: 1.15;
   }
 
   .box-status-tag {
-    font-size: 0.52rem;
-    font-weight: 800;
-    letter-spacing: 0.03em;
+    font-size: 0.59rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
     padding: 1px 4px;
     border-radius: 4px;
     text-transform: uppercase;
-  }
-
-  .tag-ok { background: rgba(16, 185, 129, 0.35); color: #A7F3D0; }
-  .tag-wait {
-    background: rgba(56, 189, 248, 0.25);
-    color: #BAE6FD;
     display: inline-flex;
     align-items: center;
     gap: 3px;
+    line-height: 1.15;
+  }
+
+  .tag-ok-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #10B981;
+    box-shadow: 0 0 6px rgba(16, 185, 129, 0.45);
+    display: inline-block;
+    flex-shrink: 0;
+  }
+
+  .tag-wait {
+    background: rgba(56, 189, 248, 0.20);
+    color: #BAE6FD;
   }
   .tag-wait-dot {
     width: 4px;
@@ -1932,21 +3126,21 @@ WIDGET_HTML = """<!DOCTYPE html>
     background: #7DD3FC;
     animation: waitDotPulse 1.5s ease-in-out infinite;
   }
-  .tag-early { background: rgba(234, 179, 8, 0.35); color: #FEF08A; }
-  .tag-sanity { background: rgba(245, 158, 11, 0.34); color: #FDE68A; border: 1px solid rgba(251, 191, 36, 0.45); }
-  .tag-late { background: rgba(249, 115, 22, 0.38); color: #FED7AA; }
-  .tag-missing { background: rgba(239, 68, 68, 0.40); color: #FECACA; }
-  .tag-offline { background: rgba(100, 116, 139, 0.35); color: #CBD5E1; }
+  .tag-early { background: rgba(234, 179, 8, 0.26); color: #FEF08A; }
+  .tag-sanity { background: rgba(245, 158, 11, 0.26); color: #FDE68A; border: 1px solid rgba(251, 191, 36, 0.35); }
+  .tag-late { background: rgba(249, 115, 22, 0.28); color: #FED7AA; }
+  .tag-missing { background: rgba(239, 68, 68, 0.32); color: #FECACA; }
+  .tag-offline { background: rgba(148, 163, 184, 0.18); color: #94A3B8; }
 
   .box-name {
-    font-size: 0.72rem;
-    font-weight: 700;
-    color: #FFFFFF;
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: #F8FAFC;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
     margin: 2px 0;
-    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+    letter-spacing: -0.005em;
   }
 
   .box-bottom {
@@ -1959,38 +3153,39 @@ WIDGET_HTML = """<!DOCTYPE html>
   .box-dots {
     display: flex;
     align-items: center;
-    gap: 2px;
+    gap: 2.5px;
   }
 
   .mini-slot {
-    width: 5px;
-    height: 5px;
+    width: 4px;
+    height: 7px;
     border-radius: 2px;
   }
 
-  .ms-on-time { background: #34D399; }
+  .ms-on-time { background: #10B981; }
   .ms-pending { background: #38BDF8; animation: waitDotPulse 1.5s ease-in-out infinite; }
-  .ms-early { background: #FACC15; }
-  .ms-late { background: #FB923C; }
-  .ms-missing { background: #F87171; }
-  .ms-awaiting { background: rgba(255, 255, 255, 0.22); }
-  .ms-not-scheduled { background: rgba(255, 255, 255, 0.08); }
+  .ms-early { background: #EAB308; }
+  .ms-late { background: #F97316; }
+  .ms-missing { background: #EF4444; }
+  .ms-awaiting { background: rgba(255, 255, 255, 0.16); }
+  .ms-not-scheduled { background: rgba(255, 255, 255, 0.06); }
 
   .box-count {
-    font-family: "SF Mono", Monaco, monospace;
-    font-size: 0.54rem;
-    font-weight: 600;
-    color: rgba(255, 255, 255, 0.75);
+    font-family: "SF Mono", Monaco, "Cascadia Code", Consolas, monospace;
+    font-size: 0.62rem;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    color: rgba(255, 255, 255, 0.65);
   }
 
   /* Footer Action Bar */
   .widget-footer {
     padding: 6px 10px;
-    border-top: 1px solid rgba(255, 255, 255, 0.07);
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
     display: flex;
     align-items: center;
     justify-content: space-between;
-    background: rgba(0, 0, 0, 0.2);
+    background: rgba(0, 0, 0, 0.18);
   }
 
   .btn-dashboard {
@@ -1998,45 +3193,54 @@ WIDGET_HTML = """<!DOCTYPE html>
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 5px;
-    background: linear-gradient(135deg, #0284C7, #0369A1);
-    color: #FFFFFF;
-    border: none;
+    gap: 6px;
+    background: rgba(255, 255, 255, 0.07);
+    color: #E2E8F0;
+    border: 1px solid rgba(255, 255, 255, 0.11);
     border-radius: 7px;
     padding: 5px 10px;
+    height: 28px;
     font-size: 0.70rem;
     font-weight: 600;
     cursor: pointer;
-    box-shadow: 0 3px 10px rgba(2, 132, 199, 0.3);
-    transition: all 0.15s var(--spring-easing);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.15s var(--spring-easing);
   }
 
   .btn-dashboard:hover {
+    background: rgba(255, 255, 255, 0.12);
+    border-color: rgba(255, 255, 255, 0.18);
+    color: #FFFFFF;
     transform: translateY(-1px);
-    box-shadow: 0 4px 14px rgba(2, 132, 199, 0.45);
+  }
+
+  .btn-dashboard:active {
+    transform: scale(0.98);
   }
 
   .btn-refresh {
-    background: rgba(255, 255, 255, 0.08);
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    color: var(--text-primary);
+    background: rgba(255, 255, 255, 0.07);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    color: #CBD5E1;
     border-radius: 7px;
-    width: 26px;
-    height: 26px;
+    width: 28px;
+    height: 28px;
     margin-left: 6px;
     display: flex;
     align-items: center;
     justify-content: center;
-    font-size: 0.74rem;
     cursor: pointer;
-    transition: all 0.15s;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
   }
 
   .btn-refresh:hover {
-    background: rgba(255, 255, 255, 0.18);
+    background: rgba(255, 255, 255, 0.12);
+    border-color: rgba(255, 255, 255, 0.18);
+    color: #FFFFFF;
   }
 
-  .rotating {
+  .btn-refresh.rotating svg {
     animation: spin 0.8s linear infinite;
   }
 
@@ -2056,36 +3260,47 @@ WIDGET_HTML = """<!DOCTYPE html>
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 8px 10px;
+    padding: 7px 10px;
     background: rgba(255, 255, 255, 0.02);
-    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
   }
 
   .btn-back {
-    display: flex;
+    display: inline-flex;
     align-items: center;
     gap: 3px;
-    background: rgba(56, 189, 248, 0.12);
-    border: 1px solid rgba(56, 189, 248, 0.25);
-    color: var(--accent-sky);
+    background: rgba(255, 255, 255, 0.07);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    color: #E2E8F0;
     border-radius: 6px;
-    padding: 3px 6px;
-    font-size: 0.68rem;
+    padding: 3px 7px;
+    font-size: 0.66rem;
     font-weight: 600;
     cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
   }
 
   .btn-back:hover {
-    background: rgba(56, 189, 248, 0.22);
+    background: rgba(255, 255, 255, 0.13);
+    border-color: rgba(255, 255, 255, 0.18);
+    color: #FFFFFF;
   }
 
   .drilldown-title {
     font-size: 0.78rem;
     font-weight: 700;
-    color: #FFFFFF;
+    color: #F8FAFC;
     display: flex;
     align-items: center;
     gap: 5px;
+  }
+
+  .drilldown-title #ddStCode {
+    font-family: "SF Mono", Monaco, "Cascadia Code", Consolas, monospace;
+    color: var(--text-secondary);
+    font-size: 0.72rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
   }
 
   .drilldown-feed {
@@ -2094,7 +3309,7 @@ WIDGET_HTML = """<!DOCTYPE html>
     padding: 6px 8px;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 5px;
   }
 
   .drilldown-feed::-webkit-scrollbar { width: 4px; }
@@ -2106,14 +3321,24 @@ WIDGET_HTML = """<!DOCTYPE html>
   .feed-card {
     background: rgba(255, 255, 255, 0.04);
     border: 1px solid rgba(255, 255, 255, 0.07);
-    border-radius: 10px;
+    border-radius: 9px;
     padding: 7px 8px;
-    transition: all 0.15s;
+    transition: background 0.15s ease, border-color 0.15s ease;
   }
 
   .feed-card:hover {
-    background: rgba(255, 255, 255, 0.07);
+    background: rgba(255, 255, 255, 0.065);
     border-color: rgba(255, 255, 255, 0.12);
+  }
+
+  .feed-card.feed-card-compact {
+    padding: 5px 8px;
+    background: rgba(255, 255, 255, 0.02);
+    border-color: rgba(255, 255, 255, 0.05);
+  }
+
+  .feed-card.feed-card-compact .feed-card-top {
+    margin-bottom: 0;
   }
 
   .feed-card-top {
@@ -2121,6 +3346,7 @@ WIDGET_HTML = """<!DOCTYPE html>
     align-items: center;
     justify-content: space-between;
     margin-bottom: 3px;
+    gap: 6px;
   }
 
   .feed-obs-time {
@@ -2129,40 +3355,46 @@ WIDGET_HTML = """<!DOCTYPE html>
     gap: 5px;
     font-size: 0.70rem;
     font-weight: 600;
-    color: #FFFFFF;
+    color: #F8FAFC;
   }
 
   .feed-hour-chip {
     background: #10B981;
     color: #FFFFFF;
-    font-family: monospace;
+    font-family: "SF Mono", Monaco, "Cascadia Code", Consolas, monospace;
     font-size: 0.60rem;
     font-weight: 700;
-    padding: 1px 4px;
+    padding: 1px 5px;
     border-radius: 4px;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
   }
 
   .feed-status-badge {
     font-size: 0.58rem;
     font-weight: 700;
-    padding: 1px 5px;
+    padding: 1px 6px;
     border-radius: 9999px;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
   }
 
-  .badge-on-time { background: rgba(16, 185, 129, 0.18); color: #34D399; border: 1px solid rgba(16, 185, 129, 0.35); }
-  .badge-wait { background: rgba(56, 189, 248, 0.20); color: #7DD3FC; border: 1px solid rgba(56, 189, 248, 0.45); }
-  .badge-early { background: rgba(234, 179, 8, 0.20); color: #FACC15; border: 1px solid rgba(234, 179, 8, 0.45); }
-  .badge-sanity { background: rgba(245, 158, 11, 0.22); color: #FCD34D; border: 1px solid rgba(251, 191, 36, 0.50); }
-  .badge-late { background: rgba(249, 115, 22, 0.20); color: #FB923C; border: 1px solid rgba(249, 115, 22, 0.45); }
-  .badge-missing { background: rgba(239, 68, 68, 0.22); color: #F87171; border: 1px solid rgba(239, 68, 68, 0.45); }
-  .badge-awaiting { background: rgba(100, 116, 139, 0.2); color: #94A3B8; border: 1px solid rgba(100, 116, 139, 0.25); }
+  .badge-on-time { background: rgba(16, 185, 129, 0.16); color: #34D399; border: 1px solid rgba(16, 185, 129, 0.32); }
+  .badge-wait { background: rgba(56, 189, 248, 0.18); color: #7DD3FC; border: 1px solid rgba(56, 189, 248, 0.40); }
+  .badge-early { background: rgba(234, 179, 8, 0.18); color: #FACC15; border: 1px solid rgba(234, 179, 8, 0.40); }
+  .badge-sanity { background: rgba(245, 158, 11, 0.20); color: #FCD34D; border: 1px solid rgba(251, 191, 36, 0.45); }
+  .badge-late { background: rgba(249, 115, 22, 0.18); color: #FB923C; border: 1px solid rgba(249, 115, 22, 0.40); }
+  .badge-missing { background: rgba(239, 68, 68, 0.20); color: #F87171; border: 1px solid rgba(239, 68, 68, 0.42); }
+  .badge-awaiting { background: rgba(255, 255, 255, 0.06); color: #94A3B8; border: 1px solid rgba(255, 255, 255, 0.10); }
 
   .drilldown-summary {
     display: flex;
     align-items: center;
     justify-content: space-between;
     padding: 5px 10px;
-    background: rgba(0, 0, 0, 0.22);
+    background: rgba(255, 255, 255, 0.02);
     border-bottom: 1px solid rgba(255, 255, 255, 0.06);
     font-size: 0.58rem;
     color: var(--text-muted);
@@ -2172,6 +3404,7 @@ WIDGET_HTML = """<!DOCTYPE html>
     display: flex;
     align-items: center;
     gap: 5px;
+    flex-wrap: wrap;
   }
 
   .dd-chip {
@@ -2179,6 +3412,9 @@ WIDGET_HTML = """<!DOCTYPE html>
     border-radius: 4px;
     font-weight: 700;
     font-size: 0.56rem;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
   }
 
   .feed-card.card-ok { border-left: 3px solid #10B981; }
@@ -2187,8 +3423,8 @@ WIDGET_HTML = """<!DOCTYPE html>
   .feed-card.card-early { border-left: 3px solid #EAB308; }
   .feed-card.card-early .feed-hour-chip { background: #CA8A04; }
   .feed-card.card-sanity {
-    background: rgba(245, 158, 11, 0.09);
-    border: 1px solid rgba(245, 158, 11, 0.35);
+    background: rgba(245, 158, 11, 0.08);
+    border: 1px solid rgba(245, 158, 11, 0.30);
     border-left: 3px solid #F59E0B;
   }
   .feed-card.card-sanity .feed-hour-chip { background: #D97706; }
@@ -2196,8 +3432,8 @@ WIDGET_HTML = """<!DOCTYPE html>
   .feed-card.card-late .feed-hour-chip { background: #EA580C; }
   .feed-card.card-missing { border-left: 3px solid #EF4444; }
   .feed-card.card-missing .feed-hour-chip { background: #DC2626; }
-  .feed-card.card-awaiting { border-left: 3px solid #64748B; }
-  .feed-card.card-awaiting .feed-hour-chip { background: #475569; }
+  .feed-card.card-awaiting { border-left: 3px solid rgba(148, 163, 184, 0.45); }
+  .feed-card.card-awaiting .feed-hour-chip { background: #334155; color: #CBD5E1; }
 
   .feed-meta-row {
     display: flex;
@@ -2209,15 +3445,16 @@ WIDGET_HTML = """<!DOCTYPE html>
   }
 
   .feed-raw-text {
-    background: rgba(0, 0, 0, 0.4);
-    border: 1px solid rgba(255, 255, 255, 0.05);
+    background: rgba(0, 0, 0, 0.36);
+    border: 1px solid rgba(255, 255, 255, 0.06);
     border-radius: 5px;
-    padding: 4px 6px;
-    font-family: "SF Mono", Monaco, "Cascadia Code", monospace;
+    padding: 5px 6px;
+    font-family: "SF Mono", Monaco, "Cascadia Code", Consolas, monospace;
     font-size: 0.64rem;
     color: #E2E8F0;
-    word-break: break-all;
-    line-height: 1.3;
+    word-break: normal;
+    overflow-wrap: break-word;
+    line-height: 1.35;
   }
 
   /* --------------------------------------------------------------------------
@@ -2229,7 +3466,7 @@ WIDGET_HTML = """<!DOCTYPE html>
     height: 100%;
     padding: 10px;
     overflow-y: auto;
-    background: rgba(15, 23, 42, 0.95);
+    background: #14161A;
   }
 
   .settings-view::-webkit-scrollbar { width: 4px; }
@@ -2239,37 +3476,55 @@ WIDGET_HTML = """<!DOCTYPE html>
     display: flex;
     align-items: center;
     justify-content: space-between;
-    margin-bottom: 10px;
+    margin-bottom: 8px;
     padding-bottom: 6px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   }
 
   .settings-heading {
-    font-size: 0.85rem;
+    font-size: 0.82rem;
     font-weight: 700;
-    color: #FFFFFF;
+    color: #F8FAFC;
     display: flex;
     align-items: center;
     gap: 6px;
   }
 
+  .settings-eyebrow {
+    font-size: 0.56rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+    margin: 4px 2px 5px 2px;
+  }
+
   .btn-done {
-    background: rgba(56, 189, 248, 0.2);
-    border: 1px solid rgba(56, 189, 248, 0.35);
-    color: var(--accent-sky);
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: #F8FAFC;
     border-radius: 6px;
-    padding: 3px 10px;
-    font-size: 0.70rem;
+    padding: 3px 9px;
+    font-size: 0.68rem;
     font-weight: 600;
     cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease;
+  }
+
+  .btn-done:hover {
+    background: rgba(255, 255, 255, 0.14);
+    border-color: rgba(255, 255, 255, 0.20);
   }
 
   .setting-group {
-    background: rgba(255, 255, 255, 0.03);
-    border: 1px solid rgba(255, 255, 255, 0.06);
+    background: rgba(255, 255, 255, 0.035);
+    border: 1px solid rgba(255, 255, 255, 0.07);
     border-radius: 10px;
     padding: 8px 10px;
-    margin-bottom: 8px;
+    margin-bottom: 7px;
   }
 
   .setting-label-row {
@@ -2278,20 +3533,81 @@ WIDGET_HTML = """<!DOCTYPE html>
     justify-content: space-between;
     font-size: 0.70rem;
     font-weight: 600;
-    color: #FFFFFF;
+    color: #F8FAFC;
     margin-bottom: 6px;
   }
 
   .setting-val-tag {
     color: var(--accent-sky);
-    font-family: monospace;
-    font-size: 0.68rem;
+    font-family: "SF Mono", Monaco, Consolas, monospace;
+    font-size: 0.66rem;
+    font-variant-numeric: tabular-nums;
   }
 
   .opacity-slider {
+    -webkit-appearance: none;
+    appearance: none;
     width: 100%;
-    accent-color: #38BDF8;
+    height: 4px;
+    border-radius: 9999px;
+    background: rgba(255, 255, 255, 0.15);
+    outline: none;
     cursor: pointer;
+    margin: 4px 0 2px 0;
+  }
+
+  .opacity-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 13px;
+    height: 13px;
+    border-radius: 50%;
+    background: #F8FAFC;
+    border: 1px solid rgba(0, 0, 0, 0.20);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+    cursor: pointer;
+    transition: transform 0.12s ease;
+  }
+
+  .opacity-slider::-webkit-slider-thumb:hover {
+    transform: scale(1.1);
+  }
+
+  .settings-view input[type="checkbox"] {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 28px;
+    height: 16px;
+    border-radius: 9999px;
+    background: rgba(255, 255, 255, 0.16);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    position: relative;
+    cursor: pointer;
+    flex-shrink: 0;
+    outline: none;
+    transition: background 0.16s ease, border-color 0.16s ease;
+  }
+
+  .settings-view input[type="checkbox"]::after {
+    content: "";
+    position: absolute;
+    top: 1px;
+    left: 1px;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: #F8FAFC;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+    transition: transform 0.16s ease;
+  }
+
+  .settings-view input[type="checkbox"]:checked {
+    background: #10B981;
+    border-color: rgba(16, 185, 129, 0.75);
+  }
+
+  .settings-view input[type="checkbox"]:checked::after {
+    transform: translateX(12px);
   }
 
   .timing-buttons {
@@ -2302,7 +3618,7 @@ WIDGET_HTML = """<!DOCTYPE html>
 
   .btn-timing {
     flex: 1;
-    background: rgba(255, 255, 255, 0.06);
+    background: rgba(255, 255, 255, 0.055);
     border: 1px solid rgba(255, 255, 255, 0.08);
     color: var(--text-secondary);
     border-radius: 6px;
@@ -2310,13 +3626,17 @@ WIDGET_HTML = """<!DOCTYPE html>
     font-size: 0.64rem;
     font-weight: 600;
     cursor: pointer;
-    text-align: center;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
   }
 
-  .btn-timing:hover { background: rgba(255, 255, 255, 0.12); color: #FFFFFF; }
+  .btn-timing:hover { background: rgba(255, 255, 255, 0.10); color: #F8FAFC; }
   .btn-timing.active {
-    background: rgba(56, 189, 248, 0.25);
-    border-color: rgba(56, 189, 248, 0.45);
+    background: rgba(56, 189, 248, 0.18);
+    border-color: rgba(56, 189, 248, 0.38);
     color: var(--accent-sky);
   }
 
@@ -2328,18 +3648,22 @@ WIDGET_HTML = """<!DOCTYPE html>
 
   .btn-sort {
     flex: 1;
-    background: rgba(255, 255, 255, 0.05);
+    background: rgba(255, 255, 255, 0.055);
     border: 1px solid rgba(255, 255, 255, 0.08);
     color: var(--text-secondary);
     border-radius: 5px;
-    padding: 3px 0;
+    padding: 4px 0;
     font-size: 0.60rem;
     font-weight: 600;
     cursor: pointer;
-    text-align: center;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    transition: background 0.15s ease, color 0.15s ease;
   }
 
-  .btn-sort:hover { background: rgba(255, 255, 255, 0.12); color: #FFFFFF; }
+  .btn-sort:hover { background: rgba(255, 255, 255, 0.10); color: #F8FAFC; }
 
   .reorder-list {
     max-height: 120px;
@@ -2349,15 +3673,17 @@ WIDGET_HTML = """<!DOCTYPE html>
     gap: 3px;
     padding-right: 2px;
   }
+  .reorder-list::-webkit-scrollbar { width: 4px; }
+  .reorder-list::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.15); border-radius: 4px; }
 
   .reorder-item {
     display: flex;
     align-items: center;
     justify-content: space-between;
     background: rgba(0, 0, 0, 0.25);
-    border: 1px solid rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.05);
     border-radius: 5px;
-    padding: 2px 6px;
+    padding: 3px 6px;
     font-size: 0.65rem;
   }
 
@@ -2369,30 +3695,41 @@ WIDGET_HTML = """<!DOCTYPE html>
   .btn-shift {
     background: rgba(255, 255, 255, 0.08);
     border: none;
-    color: #FFFFFF;
-    border-radius: 3px;
-    width: 16px;
-    height: 16px;
-    font-size: 0.55rem;
+    color: #E2E8F0;
+    border-radius: 4px;
+    width: 18px;
+    height: 18px;
     cursor: pointer;
     display: flex;
     align-items: center;
     justify-content: center;
   }
 
-  .btn-shift:hover { background: rgba(56, 189, 248, 0.3); }
+  .btn-shift:hover:not(:disabled) { background: rgba(255, 255, 255, 0.16); color: #FFFFFF; }
+  .btn-shift:disabled { opacity: 0.35; cursor: default; }
 
   .btn-save-order {
     width: 100%;
     margin-top: 6px;
-    background: linear-gradient(135deg, #10B981, #059669);
-    color: #FFFFFF;
-    border: none;
+    background: rgba(16, 185, 129, 0.18);
+    color: #A7F3D0;
+    border: 1px solid rgba(16, 185, 129, 0.38);
     border-radius: 6px;
-    padding: 5px;
+    padding: 5px 8px;
     font-size: 0.68rem;
     font-weight: 600;
     cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  }
+
+  .btn-save-order:hover {
+    background: rgba(16, 185, 129, 0.28);
+    border-color: rgba(16, 185, 129, 0.55);
+    color: #ECFDF5;
   }
 
   /* Compact Floating Capsule Mini-Widget (Matches Desktop Speed Meter Pill Size) */
@@ -2406,14 +3743,10 @@ WIDGET_HTML = """<!DOCTYPE html>
     border-radius: 9999px;
     cursor: grab;
     font-size: 0.78rem;
-    font-weight: 700;
+    font-weight: 600;
     gap: 5px;
     transition: background 0.2s ease, border-color 0.2s ease;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
-  }
-
-  .mini-status-bar:active {
-    cursor: grabbing;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
   }
 
   .capsule-left {
@@ -2430,9 +3763,9 @@ WIDGET_HTML = """<!DOCTYPE html>
     flex-shrink: 0;
   }
 
-  .mini-ok .capsule-dot { background: #10B981; box-shadow: 0 0 6px #10B981; }
+  .mini-ok .capsule-dot { background: #10B981; box-shadow: 0 0 6px rgba(16, 185, 129, 0.75); }
   .mini-wait .capsule-dot { background: #38BDF8; box-shadow: 0 0 6px #38BDF8; animation: waitDotPulse 1.5s ease-in-out infinite; }
-  .mini-early .capsule-dot { background: #FACC15; box-shadow: 0 0 6px #FACC15; }
+  .mini-early .capsule-dot { background: #EAB308; box-shadow: 0 0 6px #EAB308; }
   .mini-sanity .capsule-dot { background: #F59E0B; box-shadow: 0 0 6px #F59E0B; }
   .mini-late .capsule-dot { background: #F97316; box-shadow: 0 0 6px #F97316; }
   .mini-missing .capsule-dot { background: #EF4444; box-shadow: 0 0 6px #EF4444; animation: livePulse 1.2s infinite; }
@@ -2461,56 +3794,70 @@ WIDGET_HTML = """<!DOCTYPE html>
     width: 20px;
     height: 20px;
     border-radius: 50%;
-    border: 1px solid rgba(255, 255, 255, 0.18);
-    background: rgba(255, 255, 255, 0.12);
-    color: #FFFFFF;
+    border: 1px solid transparent;
+    background: transparent;
+    color: rgba(255, 255, 255, 0.65);
     display: flex;
     align-items: center;
     justify-content: center;
     cursor: pointer;
-    transition: transform 0.15s var(--spring-easing), background 0.15s ease;
+    position: relative;
+    transition: transform 0.15s var(--spring-easing), background 0.15s ease, color 0.15s ease;
+  }
+
+  .mini-status-bar.has-update .btn-capsule-expand::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: #38BDF8;
+    box-shadow: 0 0 5px #38BDF8;
   }
 
   .btn-capsule-expand:hover {
-    background: rgba(255, 255, 255, 0.22);
-    transform: scale(1.08);
+    background: rgba(255, 255, 255, 0.14);
+    color: #FFFFFF;
+    transform: scale(1.06);
   }
 
   .mini-status-bar.mini-ok {
-    background: linear-gradient(135deg, #064E3B, #0F292E);
-    border: 1.5px solid rgba(16, 185, 129, 0.65);
-    color: #A7F3D0;
+    background: #14161A;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: #F8FAFC;
   }
   .mini-status-bar.mini-wait {
-    background: linear-gradient(135deg, #0C4A6E, #0F172A);
-    border: 1.5px solid rgba(56, 189, 248, 0.72);
+    background: linear-gradient(135deg, #12212E, #14161A);
+    border: 1px solid rgba(56, 189, 248, 0.50);
     color: #BAE6FD;
     animation: waitBorderGlow 2.4s ease-in-out infinite;
   }
   .mini-status-bar.mini-early {
-    background: linear-gradient(135deg, #422006, #1F1A0E);
-    border: 1.5px solid rgba(234, 179, 8, 0.72);
+    background: linear-gradient(135deg, #252010, #14161A);
+    border: 1px solid rgba(234, 179, 8, 0.50);
     color: #FEF08A;
   }
   .mini-status-bar.mini-sanity {
-    background: linear-gradient(135deg, #451A03, #1E293B);
-    border: 1.5px solid rgba(245, 158, 11, 0.78);
+    background: linear-gradient(135deg, #281B0E, #14161A);
+    border: 1px solid rgba(245, 158, 11, 0.55);
     color: #FDE68A;
   }
   .mini-status-bar.mini-late {
-    background: linear-gradient(135deg, #431407, #22140E);
-    border: 1.5px solid rgba(249, 115, 22, 0.75);
+    background: linear-gradient(135deg, #2B170F, #14161A);
+    border: 1px solid rgba(249, 115, 22, 0.55);
     color: #FED7AA;
   }
   .mini-status-bar.mini-missing {
-    background: linear-gradient(135deg, #450A0A, #251015);
-    border: 1.5px solid rgba(239, 68, 68, 0.80);
+    background: linear-gradient(135deg, #2C1215, #14161A);
+    border: 1px solid rgba(239, 68, 68, 0.60);
     color: #FECACA;
   }
   .mini-status-bar.mini-offline {
-    background: linear-gradient(135deg, #1E293B, #0F172A);
-    border: 1.5px solid rgba(148, 163, 184, 0.50);
-    color: #E2E8F0;
+    background: #1A1D23;
+    border: 1px solid rgba(148, 163, 184, 0.30);
+    color: #CBD5E1;
   }
 
   @media (prefers-reduced-motion: reduce) {
@@ -2536,6 +3883,7 @@ WIDGET_HTML = """<!DOCTYPE html>
   body.compact-mode #viewDrilldown,
   body.compact-mode #viewSettings,
   body.compact-mode .alert-banner,
+  body.compact-mode .update-banner,
   body.compact-mode .offline-banner {
     display: none !important;
   }
@@ -2548,7 +3896,44 @@ WIDGET_HTML = """<!DOCTYPE html>
     height: 100%;
     border-radius: 9999px !important;
     border: none !important;
+    box-shadow: none !important;
     background: transparent !important;
+  }
+
+  .widget-toast {
+    position: absolute;
+    left: 12px;
+    right: 12px;
+    bottom: 42px;
+    z-index: 50;
+    padding: 6px 10px;
+    border-radius: 9px;
+    background: rgba(20, 22, 26, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.50);
+    color: #F8FAFC;
+    font-size: 0.65rem;
+    font-weight: 600;
+    text-align: center;
+    pointer-events: none;
+    opacity: 0;
+    transform: translateY(8px) scale(0.97);
+    transition: opacity 0.2s var(--spring-easing), transform 0.22s var(--spring-easing);
+  }
+  .widget-toast.show {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  .widget-toast.toast-error {
+    border-color: rgba(239, 68, 68, 0.55);
+    color: #FECACA;
+  }
+  .widget-toast.toast-success {
+    border-color: rgba(16, 185, 129, 0.50);
+    color: #A7F3D0;
+  }
+  body.compact-mode .widget-toast {
+    display: none !important;
   }
 </style>
 </head>
@@ -2556,24 +3941,74 @@ WIDGET_HTML = """<!DOCTYPE html>
 
 <div class="widget-card" id="widgetCard">
   <!-- Draggable Header -->
-  <div class="widget-header pywebview-drag-region" onmousedown="startWindowDrag(event)">
+  <div class="widget-header" onmousedown="startWindowDrag(event)">
     <div class="title-area">
-      <span class="title-icon">🌤️</span>
+      <span class="title-icon" aria-hidden="true">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"></path>
+        </svg>
+      </span>
       <span class="title-text">IMD SYNOP</span>
       <span class="pulse-dot" id="livePulseDot" title="Live Observation Active"></span>
     </div>
     <div class="controls-area">
-      <button class="btn-control alert-on" id="btnSound" title="Toggle Late Synop Audio Alert" onclick="toggleSound()">🔔</button>
-      <button class="btn-control" id="btnSettings" title="Widget Settings (Opacity, Scan, Ordering)" onclick="openSettings()">⚙️</button>
-      <button class="btn-control active" id="btnPin" title="Toggle Always on Top" onclick="togglePin()">📌</button>
-      <button class="btn-control" id="btnCompact" title="Minimize to Status Mini-Widget" onclick="toggleCompact()">🗕</button>
-      <button class="btn-control close" title="Close Widget" onclick="closeWidget()">✕</button>
+      <button class="btn-control alert-on" id="btnSound" title="Toggle Late Synop Audio Alert" onclick="toggleSound()">
+        <svg class="icon-sound-on" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"></path>
+          <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"></path>
+        </svg>
+        <svg class="icon-sound-off" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M8.7 3A6 6 0 0 1 18 8a21.3 21.3 0 0 0 .6 5"></path>
+          <path d="M17 17H3s3-2 3-9a4.67 4.67 0 0 1 .3-1.7"></path>
+          <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"></path>
+          <line x1="2" y1="2" x2="22" y2="22"></line>
+        </svg>
+      </button>
+      <button class="btn-control" id="btnSettings" title="Widget Settings (Opacity, Scan, Ordering)" onclick="openSettings()">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path>
+          <circle cx="12" cy="12" r="3"></circle>
+        </svg>
+      </button>
+      <button class="btn-control active" id="btnPin" title="Toggle Always on Top" onclick="togglePin()">
+        <svg class="icon-pin-on" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="12" y1="17" x2="12" y2="22"></line>
+          <path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"></path>
+        </svg>
+        <svg class="icon-pin-off" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="2" y1="2" x2="22" y2="22"></line>
+          <line x1="12" y1="17" x2="12" y2="22"></line>
+          <path d="M9 9v1.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V17h12"></path>
+          <path d="M15 9.34V6h1a2 2 0 0 0 0-4H7.89"></path>
+        </svg>
+      </button>
+      <button class="btn-control" id="btnCompact" title="Minimize to Status Mini-Widget" onclick="toggleCompact()">
+        <svg class="icon-collapse" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="4 14 10 14 10 20"></polyline>
+          <polyline points="20 10 14 10 14 4"></polyline>
+          <line x1="14" y1="10" x2="21" y2="3"></line>
+          <line x1="3" y1="21" x2="10" y2="14"></line>
+        </svg>
+        <svg class="icon-expand" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="15 3 21 3 21 9"></polyline>
+          <polyline points="9 21 3 21 3 15"></polyline>
+          <line x1="21" y1="3" x2="14" y2="10"></line>
+          <line x1="3" y1="21" x2="10" y2="14"></line>
+        </svg>
+      </button>
+      <span class="controls-divider" aria-hidden="true"></span>
+      <button class="btn-control close" title="Close Widget" onclick="closeWidget()">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
+        </svg>
+      </button>
     </div>
   </div>
 
   <!-- Clock & Scan Status Bar (also draggable) -->
   <div class="clock-section" style="cursor: grab;" onmousedown="startWindowDrag(event)">
-    <span class="clock-utc" id="clockUtc">--:--:-- UTC</span>
+    <span class="clock-utc" id="clockUtc"><span class="clock-hhmm">--:--</span><span class="clock-ss">:-- UTC</span></span>
     <div class="clock-right">
       <span class="clock-ist" id="clockIst">--:--:-- IST</span>
       <span class="scan-pill" title="Dynamic Polling Status">
@@ -2584,7 +4019,7 @@ WIDGET_HTML = """<!DOCTYPE html>
   </div>
 
   <!-- Capsule Mini-Widget (visible when minimized to compact capsule mode) -->
-  <div class="mini-status-bar mini-ok" id="miniStatusBar" onmousedown="startWindowDrag(event)" ondblclick="toggleCompact()" title="Drag to move · Double-click or press ⤢ to expand">
+  <div class="mini-status-bar mini-ok" id="miniStatusBar" onmousedown="startWindowDrag(event)" ondblclick="toggleCompact()" title="Drag to move · Double-click or click expand">
     <div class="capsule-left">
       <span class="capsule-dot"></span>
       <span class="capsule-label" id="miniStatusText">All OK</span>
@@ -2592,11 +4027,11 @@ WIDGET_HTML = """<!DOCTYPE html>
     <div class="capsule-right">
       <span class="capsule-meta" id="capsuleMeta">--</span>
       <button class="btn-capsule-expand" onclick="event.stopPropagation(); toggleCompact();" title="Expand Full Grid">
-        <svg width="9" height="9" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <polyline points="10 2 14 2 14 6"></polyline>
-          <polyline points="6 14 2 14 2 10"></polyline>
-          <line x1="14" y1="2" x2="9" y2="7"></line>
-          <line x1="2" y1="14" x2="7" y2="9"></line>
+        <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="15 3 21 3 21 9"></polyline>
+          <polyline points="9 21 3 21 3 15"></polyline>
+          <line x1="21" y1="3" x2="14" y2="10"></line>
+          <line x1="3" y1="21" x2="10" y2="14"></line>
         </svg>
       </button>
     </div>
@@ -2604,16 +4039,65 @@ WIDGET_HTML = """<!DOCTYPE html>
 
   <!-- Offline Banner (shown when internet / AMSS is unreachable) -->
   <div class="offline-banner" id="offlineBanner" onclick="triggerRefresh()" title="Click to retry connection">
-    <span id="offlineBannerText">📡 No Internet · Reconnecting...</span>
-    <span style="color: var(--accent-sky); font-weight: 700;">Retry ↻</span>
+    <span class="banner-lead">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;">
+        <line x1="2" y1="2" x2="22" y2="22"></line>
+        <path d="M8.5 16.5a5 5 0 0 1 7 0"></path>
+        <path d="M2 8.82a15 15 0 0 1 4.17-2.65"></path>
+        <path d="M10.66 5c4.01-.36 8.14.9 11.34 3.76"></path>
+        <path d="M16.85 11.25a10 10 0 0 1 2.22 1.68"></path>
+        <path d="M5 13a10 10 0 0 1 5.24-2.76"></path>
+        <line x1="12" y1="20" x2="12.01" y2="20"></line>
+      </svg>
+      <span id="offlineBannerText">No Internet · Reconnecting...</span>
+    </span>
+    <span style="color: var(--accent-sky); font-weight: 700; display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0;">
+      <span>Retry</span>
+      <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path>
+        <path d="M21 3v5h-5"></path>
+        <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"></path>
+        <path d="M8 16H3v5"></path>
+      </svg>
+    </span>
   </div>
 
   <!-- Alert Banner (shown when a station sends late synop) -->
   <div class="alert-banner" id="alertBanner" onclick="onAlertBannerClick()">
-    <span id="alertBannerText">⚠️ Late Synop Detected</span>
-    <div style="display: flex; align-items: center; gap: 6px;">
-      <button onclick="acknowledgeAlert(event)" style="background: rgba(255,255,255,0.2); border: 1px solid rgba(255,255,255,0.35); color: #fff; border-radius: 4px; padding: 1px 6px; font-size: 0.62rem; font-weight: 700; cursor: pointer;" title="Silence alert tone">OK</button>
-      <span>Inspect ›</span>
+    <span class="banner-lead">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;">
+        <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"></path>
+        <line x1="12" y1="9" x2="12" y2="13"></line>
+        <line x1="12" y1="17" x2="12.01" y2="17"></line>
+      </svg>
+      <span id="alertBannerText">Late Synop Detected</span>
+    </span>
+    <div style="display: flex; align-items: center; gap: 6px; flex-shrink: 0;">
+      <button onclick="acknowledgeAlert(event)" style="background: rgba(255,255,255,0.16); border: 1px solid rgba(255,255,255,0.28); color: #fff; border-radius: 4px; padding: 1px 6px; font-size: 0.62rem; font-weight: 700; cursor: pointer;" title="Silence alert tone">OK</button>
+      <span style="display:inline-flex;align-items:center;gap:2px;">Inspect
+        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
+      </span>
+    </div>
+  </div>
+
+  <!-- OTA Update Banner (shown when a newer GitHub Release is available) -->
+  <div class="update-banner" id="updateBanner">
+    <span class="banner-lead">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;">
+        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+        <polyline points="7 10 12 15 17 10"></polyline>
+        <line x1="12" y1="15" x2="12" y2="3"></line>
+      </svg>
+      <span id="updateBannerText">Update available</span>
+    </span>
+    <div style="display: flex; align-items: center; gap: 4px; flex-shrink: 0;">
+      <button class="btn-update-cta" id="btnBannerUpdate" onclick="installUpdateNow()">Update</button>
+      <button class="btn-banner-dismiss" onclick="dismissUpdateBanner()" title="Dismiss">
+        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
+        </svg>
+      </button>
     </div>
   </div>
 
@@ -2635,17 +4119,40 @@ WIDGET_HTML = """<!DOCTYPE html>
     </div>
     <div class="widget-footer">
       <button class="btn-dashboard" onclick="openDashboard()">
-        <span>📊</span>
-        <span>Open Web Dashboard</span>
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
+          <polyline points="15 3 21 3 21 9"></polyline>
+          <line x1="10" y1="14" x2="21" y2="3"></line>
+        </svg>
+        <span>Open Dashboard</span>
       </button>
-      <button class="btn-refresh" id="btnRefresh" title="Refresh Now" onclick="triggerRefresh()">🔄</button>
+      <button class="btn-refresh" id="btnShare" title="Share with Friends" onclick="shareWithFriends()">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="18" cy="5" r="3"></circle>
+          <circle cx="6" cy="12" r="3"></circle>
+          <circle cx="18" cy="19" r="3"></circle>
+          <line x1="8.59" y1="13.51" x2="15.42" y2="17.49"></line>
+          <line x1="15.41" y1="6.51" x2="8.59" y2="10.49"></line>
+        </svg>
+      </button>
+      <button class="btn-refresh" id="btnRefresh" title="Refresh Now" onclick="triggerRefresh()">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path>
+          <path d="M21 3v5h-5"></path>
+          <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"></path>
+          <path d="M8 16H3v5"></path>
+        </svg>
+      </button>
     </div>
   </div>
 
   <!-- 2. STATION DRILL-DOWN VIEW (All Relevant Information + Reverse Chronological Feed) -->
   <div class="view-panel drilldown-view" id="viewDrilldown">
     <div class="drilldown-header">
-      <button class="btn-back" onclick="closeDrilldown()">‹ All Stations</button>
+      <button class="btn-back" onclick="closeDrilldown()">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
+        <span>All Stations</span>
+      </button>
       <div class="drilldown-title">
         <span id="ddStCode">42027</span>
         <span id="ddStName">Srinagar</span>
@@ -2656,19 +4163,40 @@ WIDGET_HTML = """<!DOCTYPE html>
     <div class="drilldown-feed" id="drilldownFeed"></div>
     <div class="widget-footer">
       <button class="btn-dashboard" onclick="copyLatestSynop()">
-        <span>📋</span>
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <rect width="14" height="14" x="8" y="8" rx="2" ry="2"></rect>
+          <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path>
+        </svg>
         <span>Copy Latest AAXX</span>
       </button>
-      <button class="btn-refresh" title="Refresh Station" onclick="triggerRefresh()">🔄</button>
+      <button class="btn-refresh" title="Refresh Station" onclick="triggerRefresh()">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path>
+          <path d="M21 3v5h-5"></path>
+          <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"></path>
+          <path d="M8 16H3v5"></path>
+        </svg>
+      </button>
     </div>
   </div>
 
   <!-- 3. SETTINGS OVERLAY VIEW (Opacity, Scan Interval, Re-ordering) -->
   <div class="view-panel settings-view" id="viewSettings">
     <div class="settings-top">
-      <span class="settings-heading">⚙️ Widget Preferences</span>
-      <button class="btn-done" onclick="closeSettings()">‹ Done</button>
+      <span class="settings-heading">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="color: var(--text-secondary);">
+          <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path>
+          <circle cx="12" cy="12" r="3"></circle>
+        </svg>
+        <span>Widget Preferences</span>
+      </span>
+      <button class="btn-done" onclick="closeSettings()">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
+        <span>Done</span>
+      </button>
     </div>
+
+    <div class="settings-eyebrow">APPEARANCE &amp; ALERTS</div>
 
     <!-- Opacity Level Changer -->
     <div class="setting-group">
@@ -2679,15 +4207,60 @@ WIDGET_HTML = """<!DOCTYPE html>
       <input type="range" class="opacity-slider" id="opacitySlider" min="30" max="100" value="88" oninput="changeOpacity(this.value)">
     </div>
 
+    <!-- Sound Alert Settings -->
+    <div class="setting-group">
+      <div class="setting-label-row">
+        <span>Sound Notifications</span>
+        <div style="display: flex; gap: 4px;">
+          <button class="btn-back" style="font-size: 0.58rem; padding: 2px 6px;" onclick="testCalmSound()">
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M9 18V5l12-2v13"></path>
+              <circle cx="6" cy="18" r="3"></circle>
+              <circle cx="18" cy="16" r="3"></circle>
+            </svg>
+            <span>Test Calm</span>
+          </button>
+          <button class="btn-back" style="font-size: 0.58rem; padding: 2px 6px;" onclick="testAlertSound()">
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+              <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+              <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+            </svg>
+            <span>Test Late</span>
+          </button>
+        </div>
+      </div>
+      <label class="setting-check-row" style="margin-top: 2px;">
+        <span>Calm chime when any new SYNOP arrives</span>
+        <input type="checkbox" id="cfgNotifyNewSynop" checked onchange="toggleNotifyNewSynop(this.checked)">
+      </label>
+      <div style="font-size: 0.62rem; color: var(--text-muted); margin-top: 4px;">
+        Plays a gentle harmonic tone for new arrivals and a repeating chime when a station is late/missing.
+      </div>
+    </div>
+
+    <div class="settings-eyebrow">POLLING &amp; SYNC</div>
+
     <!-- Dynamic Polling & Window Controls -->
     <div class="setting-group">
       <div class="setting-label-row">
-        <span>Polling Mode & Timing</span>
+        <span>Polling Mode &amp; Timing</span>
         <span class="setting-val-tag" id="timingVal">Dynamic</span>
       </div>
       <div class="timing-buttons" style="margin-bottom: 6px;">
-        <div class="btn-timing active" id="modeDynamicBtn" onclick="setPollingMode('dynamic')">⚡ Auto Dynamic</div>
-        <div class="btn-timing" id="modeFixedBtn" onclick="setPollingMode('fixed')">⏱️ Fixed</div>
+        <div class="btn-timing active" id="modeDynamicBtn" onclick="setPollingMode('dynamic')">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+          </svg>
+          <span>Auto Dynamic</span>
+        </div>
+        <div class="btn-timing" id="modeFixedBtn" onclick="setPollingMode('fixed')">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="10"></circle>
+            <polyline points="12 6 12 12 16 14"></polyline>
+          </svg>
+          <span>Fixed</span>
+        </div>
       </div>
 
       <div id="dynamicControls">
@@ -2764,24 +4337,6 @@ WIDGET_HTML = """<!DOCTYPE html>
       </div>
     </div>
 
-    <!-- Sound Alert Settings -->
-    <div class="setting-group">
-      <div class="setting-label-row">
-        <span>Sound Notifications</span>
-        <div style="display: flex; gap: 4px;">
-          <button class="btn-back" style="font-size: 0.58rem; padding: 1px 6px;" onclick="testCalmSound()">🎵 Test Calm</button>
-          <button class="btn-back" style="font-size: 0.58rem; padding: 1px 6px;" onclick="testAlertSound()">🔊 Test Late</button>
-        </div>
-      </div>
-      <label class="setting-check-row" style="margin-top: 2px;">
-        <span>Calm chime when any new SYNOP arrives</span>
-        <input type="checkbox" id="cfgNotifyNewSynop" checked onchange="toggleNotifyNewSynop(this.checked)">
-      </label>
-      <div style="font-size: 0.62rem; color: var(--text-muted); margin-top: 4px;">
-        Plays a gentle harmonic tone for new arrivals and a repeating chime when a station is late/missing.
-      </div>
-    </div>
-
     <!-- Windows Boot Startup Setting -->
     <div class="setting-group">
       <div class="setting-label-row">
@@ -2794,29 +4349,141 @@ WIDGET_HTML = """<!DOCTYPE html>
       </label>
     </div>
 
+    <div class="settings-eyebrow">STATION ORDER</div>
+
     <!-- Station Re-structuring -->
     <div class="setting-group">
       <div class="setting-label-row">
         <span>Re-structure Station Order</span>
       </div>
       <div class="sort-actions">
-        <div class="btn-sort" onclick="sortStations('attention')">⚠️ Attention First</div>
-        <div class="btn-sort" onclick="sortStations('id')">🔢 By ID</div>
-        <div class="btn-sort" onclick="sortStations('name')">🔤 By Name</div>
+        <div class="btn-sort" onclick="sortStations('attention')">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"></path>
+            <line x1="12" y1="9" x2="12" y2="13"></line>
+            <line x1="12" y1="17" x2="12.01" y2="17"></line>
+          </svg>
+          <span>Attention First</span>
+        </div>
+        <div class="btn-sort" onclick="sortStations('id')">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="4" y1="9" x2="20" y2="9"></line>
+            <line x1="4" y1="15" x2="20" y2="15"></line>
+            <line x1="10" y1="3" x2="8" y2="21"></line>
+            <line x1="16" y1="3" x2="14" y2="21"></line>
+          </svg>
+          <span>By ID</span>
+        </div>
+        <div class="btn-sort" onclick="sortStations('name')">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="4 7 4 4 20 4 20 7"></polyline>
+            <line x1="9" y1="20" x2="15" y2="20"></line>
+            <line x1="12" y1="4" x2="12" y2="20"></line>
+          </svg>
+          <span>By Name</span>
+        </div>
       </div>
       <div class="reorder-list" id="reorderList"></div>
-      <button class="btn-save-order" onclick="saveStationOrder()">💾 Save & Persist Station Order</button>
+      <button class="btn-save-order" onclick="saveStationOrder()">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="20 6 9 17 4 12"></polyline>
+        </svg>
+        <span>Save &amp; Persist Station Order</span>
+      </button>
+    </div>
+
+    <div class="settings-eyebrow">UPDATES &amp; SHARING</div>
+
+    <!-- OTA Updates -->
+    <div class="setting-group">
+      <div class="setting-label-row">
+        <span>App Updates (OTA)</span>
+        <span class="setting-val-tag" id="appVersionTag">v1.2.0</span>
+      </div>
+      <div id="updateStatusText" style="font-size: 0.62rem; color: var(--text-secondary);">
+        Check GitHub Releases for the latest Windows build.
+      </div>
+      <label class="setting-check-row">
+        <span>Auto-check for updates on launch</span>
+        <input type="checkbox" id="cfgAutoUpdate" checked onchange="toggleAutoCheckUpdates(this.checked)">
+      </label>
+      <label class="setting-check-row">
+        <span>Auto-install updates when ready</span>
+        <input type="checkbox" id="cfgAutoInstallUpdate" checked onchange="toggleAutoInstallUpdates(this.checked)">
+      </label>
+      <div class="setting-action-row">
+        <button class="setting-action-btn" id="btnCheckUpdates" onclick="checkUpdatesNow()">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path>
+            <path d="M21 3v5h-5"></path>
+            <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"></path>
+            <path d="M8 16H3v5"></path>
+          </svg>
+          <span>Check Now</span>
+        </button>
+        <button class="setting-action-btn primary" id="btnInstallUpdate" style="display: none;" onclick="installUpdateNow()">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="7 10 12 15 17 10"></polyline>
+            <line x1="12" y1="15" x2="12" y2="3"></line>
+          </svg>
+          <span>Install Update</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Share with Friends -->
+    <div class="setting-group">
+      <div class="setting-label-row">
+        <span>Share with Friends</span>
+      </div>
+      <div style="font-size: 0.62rem; color: var(--text-muted);">
+        Share the download link with fellow meteorological observers.
+      </div>
+      <div class="share-url-pill" id="shareUrlPreview">https://github.com/Aman6390/synop-sanity-checker/releases/latest</div>
+      <div class="setting-action-row">
+        <button class="setting-action-btn primary" onclick="shareWithFriends()">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect width="14" height="14" x="8" y="8" rx="2" ry="2"></rect>
+            <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path>
+          </svg>
+          <span>Copy Invite Link</span>
+        </button>
+        <button class="setting-action-btn" onclick="openSharePage()">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
+            <polyline points="15 3 21 3 21 9"></polyline>
+            <line x1="10" y1="14" x2="21" y2="3"></line>
+          </svg>
+          <span>Open Page</span>
+        </button>
+      </div>
     </div>
   </div>
 
+  <div class="widget-toast" id="widgetToast" role="status" aria-live="polite"></div>
 </div>
 
 <script>
+  function escHtml(v) {
+    return String(v ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  const ICON_WARN_10 = '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"></path><line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>';
+  const ICON_WIFI_OFF_11 = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;"><line x1="2" y1="2" x2="22" y2="22"></line><path d="M8.5 16.5a5 5 0 0 1 7 0"></path><path d="M2 8.82a15 15 0 0 1 4.17-2.65"></path><path d="M10.66 5c4.01-.36 8.14.9 11.34 3.76"></path><path d="M16.85 11.25a10 10 0 0 1 2.22 1.68"></path><path d="M5 13a10 10 0 0 1 5.24-2.76"></path><line x1="12" y1="20" x2="12.01" y2="20"></line></svg>';
+  const ICON_CHEVRON_UP = '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"></polyline></svg>';
+  const ICON_CHEVRON_DOWN = '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>';
+
   let isPinned = true;
   let isCompact = false;
   let isSoundEnabled = true;
   let currentScanSecs = 900;
-  let scanRemainingSecs = 900;
+  let nextScanEpochMs = 0;
   let hasHydratedTimer = false;
   let isIdleMode = false;
   let isExpectationWindow = false;
@@ -2825,11 +4492,47 @@ WIDGET_HTML = """<!DOCTYPE html>
   let scanTimerInterval = null;
   let lastData = null;
   let activeDrilldownId = null;
+  let isSettingsOpen = false;
   let stationsOrder = [];
+  let toastTimer = null;
+  let autoCheckUpdatesEnabled = true;
+  let autoInstallUpdatesEnabled = true;
+  let latestUpdateInfo = null;
+  let dismissedUpdateTag = null;
+  let stagedUpdateTag = null;
+  let autoInstallTimer = null;
+  let autoInstallCountdown = 0;
+  let wasOfflineForUpdate = false;
+  let isCheckingUpdates = false;
+  let isInstallingUpdate = false;
+  let shareAppUrl = 'https://github.com/Aman6390/synop-sanity-checker/releases/latest';
+  let shareAppMessage = 'IMD SYNOP Monitor — Real-time WMO AAXX & SLA widget for Windows: ' + shareAppUrl;
+
+  function showToast(message, isError = false) {
+    const el = document.getElementById('widgetToast');
+    if (!el) return;
+    el.innerText = message;
+    el.classList.remove('toast-error', 'toast-success', 'show');
+    el.classList.add(isError ? 'toast-error' : 'toast-success');
+    void el.offsetWidth;
+    el.classList.add('show');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      el.classList.remove('show');
+    }, 2400);
+  }
+
+  function getRemainingScanSecs() {
+    if (nextScanEpochMs > 0) {
+      return Math.max(0, Math.ceil((nextScanEpochMs - Date.now()) / 1000));
+    }
+    return Math.max(0, currentScanSecs);
+  }
 
   function renderCountdownText() {
-    const mins = Math.floor(Math.max(0, scanRemainingSecs) / 60);
-    const secs = Math.max(0, scanRemainingSecs) % 60;
+    const remainingSecs = getRemainingScanSecs();
+    const mins = Math.floor(remainingSecs / 60);
+    const secs = remainingSecs % 60;
     const timeStr = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
     const el = document.getElementById('scanCountdown');
     if (el) {
@@ -2839,7 +4542,7 @@ WIDGET_HTML = """<!DOCTYPE html>
     const capMeta = document.getElementById('capsuleMeta');
     if (capMeta) {
       const shortTime = mins > 0 ? `${mins}m` : `${secs}s`;
-      capMeta.innerText = isOfflineMode ? `↻${shortTime}` : shortTime;
+      capMeta.innerText = isOfflineMode ? `Off ${shortTime}` : shortTime;
     }
   }
 
@@ -2851,7 +4554,10 @@ WIDGET_HTML = """<!DOCTYPE html>
     const utcHours = String(now.getUTCHours()).padStart(2, '0');
     const utcMins = String(now.getUTCMinutes()).padStart(2, '0');
     const utcSecs = String(now.getUTCSeconds()).padStart(2, '0');
-    document.getElementById('clockUtc').innerText = `${utcHours}:${utcMins}:${utcSecs} UTC`;
+    const clockUtcEl = document.getElementById('clockUtc');
+    if (clockUtcEl) {
+      clockUtcEl.innerHTML = `<span class="clock-hhmm">${utcHours}:${utcMins}</span><span class="clock-ss">:${utcSecs} UTC</span>`;
+    }
 
     const istTime = new Date(now.getTime() + (5.5 * 60 * 60 * 1000));
     const istHours = String(istTime.getUTCHours()).padStart(2, '0');
@@ -2859,18 +4565,16 @@ WIDGET_HTML = """<!DOCTYPE html>
     const istSecs = String(istTime.getUTCSeconds()).padStart(2, '0');
     document.getElementById('clockIst').innerText = `${istHours}:${istMins}:${istSecs} IST`;
 
-    // Scan countdown (also wake up immediately if wall clock reaches next active window)
+    // Scan countdown using absolute nextScanEpochMs so sleep/resume wakes immediately on schedule
     if (hasHydratedTimer) {
-      if (currentPollingMode === 'dynamic' && !isExpectationWindow && nextWindowStartMs > 0 && Date.now() >= nextWindowStartMs) {
+      const nowMs = Date.now();
+      if (currentPollingMode === 'dynamic' && !isExpectationWindow && nextWindowStartMs > 0 && nowMs >= nextWindowStartMs) {
         nextWindowStartMs = 0;
-        scanRemainingSecs = currentScanSecs;
+        nextScanEpochMs = nowMs + currentScanSecs * 1000;
         loadData();
-      } else {
-        scanRemainingSecs--;
-        if (scanRemainingSecs <= 0) {
-          scanRemainingSecs = currentScanSecs;
-          loadData();
-        }
+      } else if (nextScanEpochMs > 0 && nowMs >= nextScanEpochMs) {
+        nextScanEpochMs = nowMs + currentScanSecs * 1000;
+        loadData();
       }
       renderCountdownText();
     }
@@ -2882,12 +4586,19 @@ WIDGET_HTML = """<!DOCTYPE html>
   // Web Audio Synthesizer (Calm Arrival Tone + Late Alert Chime)
   // --------------------------------------------------------------------------
   let alertLoopInterval = null;
-  let currentAlertSig = null;
-  let acknowledgedAlertSig = null;
+  let activeAlertKeys = new Set();
+  const acknowledgedAlertKeys = new Set();
   let isNotifyNewEnabled = true;
   let hasBaselineSync = false;
   const knownReceivedSlots = new Set();
   let sharedAudioCtx = null;
+
+  function hasUnacknowledgedAlerts() {
+    for (const k of activeAlertKeys) {
+      if (!acknowledgedAlertKeys.has(k)) return true;
+    }
+    return false;
+  }
 
   function getAudioCtx() {
     if (!sharedAudioCtx) {
@@ -2927,8 +4638,8 @@ WIDGET_HTML = """<!DOCTYPE html>
     }
   }
 
-  function playAlertSound() {
-    if (!isSoundEnabled) return;
+  function playAlertSound(force = false) {
+    if (!force && !isSoundEnabled) return;
     try {
       const audioCtx = getAudioCtx();
       const osc = audioCtx.createOscillator();
@@ -2948,11 +4659,11 @@ WIDGET_HTML = """<!DOCTYPE html>
   }
 
   function startContinuousAlert() {
-    if (!isSoundEnabled) return;
+    if (!isSoundEnabled || !hasUnacknowledgedAlerts()) return;
     if (alertLoopInterval) return; // already ringing
     playAlertSound();
     alertLoopInterval = setInterval(() => {
-      if (!isSoundEnabled || currentAlertSig === acknowledgedAlertSig) {
+      if (!isSoundEnabled || !hasUnacknowledgedAlerts()) {
         stopContinuousAlert();
         return;
       }
@@ -2969,12 +4680,14 @@ WIDGET_HTML = """<!DOCTYPE html>
 
   function acknowledgeAlert(e) {
     if (e) e.stopPropagation();
-    acknowledgedAlertSig = currentAlertSig;
+    for (const k of activeAlertKeys) {
+      acknowledgedAlertKeys.add(k);
+    }
     stopContinuousAlert();
   }
 
   function testAlertSound() {
-    playAlertSound();
+    playAlertSound(true);
   }
 
   function testCalmSound() {
@@ -2993,14 +4706,12 @@ WIDGET_HTML = """<!DOCTYPE html>
     const btn = document.getElementById('btnSound');
     if (!btn) return;
     if (isSoundEnabled) {
-      btn.innerText = '🔔';
       btn.classList.add('alert-on');
       btn.title = 'Late Synop Audio Alert: ON';
-      if (currentAlertSig && currentAlertSig !== acknowledgedAlertSig) {
+      if (hasUnacknowledgedAlerts()) {
         startContinuousAlert();
       }
     } else {
-      btn.innerText = '🔕';
       btn.classList.remove('alert-on');
       btn.title = 'Late Synop Audio Alert: MUTED';
       stopContinuousAlert();
@@ -3017,12 +4728,62 @@ WIDGET_HTML = """<!DOCTYPE html>
   // --------------------------------------------------------------------------
   // Native Free Window Dragging & Opacity Level Changer
   // --------------------------------------------------------------------------
+  let _dragPending = null;
+
+  function __onNativeDragEnd() {
+    document.body.classList.remove('is-dragging');
+    if (_dragPending) {
+      _dragPending.cleanup();
+      _dragPending = null;
+    }
+  }
+  window.__onNativeDragEnd = __onNativeDragEnd;
+
   function startWindowDrag(e) {
     if (e.button !== 0) return;
     if (e.target && e.target.closest('button, input, select, a, .scan-pill')) return;
-    if (window.pywebview && window.pywebview.api && window.pywebview.api.start_drag) {
-      window.pywebview.api.start_drag();
+    if (_dragPending) {
+      _dragPending.cleanup();
+      _dragPending = null;
     }
+    const startX = e.screenX;
+    const startY = e.screenY;
+
+    const cleanup = () => {
+      window.removeEventListener('mousemove', onMove, true);
+      window.removeEventListener('mouseup', onUp, true);
+      window.removeEventListener('pointerup', onUp, true);
+      window.removeEventListener('pointercancel', onUp, true);
+      window.removeEventListener('blur', onUp);
+      document.body.classList.remove('is-dragging');
+    };
+
+    const onUp = () => {
+      cleanup();
+      _dragPending = null;
+    };
+
+    const onMove = (ev) => {
+      if ((ev.buttons & 1) === 0) {
+        onUp();
+        return;
+      }
+      if (Math.abs(ev.screenX - startX) >= 3 || Math.abs(ev.screenY - startY) >= 3) {
+        cleanup();
+        _dragPending = null;
+        if (window.pywebview && window.pywebview.api && window.pywebview.api.start_drag) {
+          window.pywebview.api.start_drag();
+        }
+      }
+    };
+
+    _dragPending = { cleanup };
+    document.body.classList.add('is-dragging');
+    window.addEventListener('mousemove', onMove, true);
+    window.addEventListener('mouseup', onUp, true);
+    window.addEventListener('pointerup', onUp, true);
+    window.addEventListener('pointercancel', onUp, true);
+    window.addEventListener('blur', onUp);
   }
 
   function changeOpacity(val, skipPersist) {
@@ -3043,23 +4804,26 @@ WIDGET_HTML = """<!DOCTYPE html>
 
   function hydratePollingAndSyncUI(data) {
     const ps = data.polling_settings || {};
-    currentPollingMode = ps.mode || 'dynamic';
-    document.getElementById('modeDynamicBtn').classList.toggle('active', currentPollingMode === 'dynamic');
-    document.getElementById('modeFixedBtn').classList.toggle('active', currentPollingMode === 'fixed');
-    document.getElementById('dynamicControls').style.display = currentPollingMode === 'dynamic' ? 'block' : 'none';
-    document.getElementById('fixedControls').style.display = currentPollingMode === 'fixed' ? 'block' : 'none';
-
-    if (ps.window_before_mins !== undefined) document.getElementById('cfgBeforeMins').value = String(ps.window_before_mins);
-    if (ps.window_after_mins !== undefined) document.getElementById('cfgAfterMins').value = String(ps.window_after_mins);
-    if (ps.active_interval_secs !== undefined) document.getElementById('cfgActiveSecs').value = String(ps.active_interval_secs);
-    if (ps.idle_interval_secs !== undefined) document.getElementById('cfgIdleSecs').value = String(ps.idle_interval_secs);
-    if (ps.early_exit_on_complete !== undefined) document.getElementById('cfgEarlyExit').checked = Boolean(ps.early_exit_on_complete);
-
     const fixedSecs = ps.fixed_interval_secs || 60;
     const fixedLbl = fixedSecs < 60 ? `${fixedSecs}s` : `${Math.floor(fixedSecs/60)}m`;
-    document.querySelectorAll('#fixedControls .btn-timing').forEach(b => {
-      b.classList.toggle('active', b.innerText === fixedLbl);
-    });
+
+    if (!isSettingsOpen) {
+      currentPollingMode = ps.mode || 'dynamic';
+      document.getElementById('modeDynamicBtn').classList.toggle('active', currentPollingMode === 'dynamic');
+      document.getElementById('modeFixedBtn').classList.toggle('active', currentPollingMode === 'fixed');
+      document.getElementById('dynamicControls').style.display = currentPollingMode === 'dynamic' ? 'block' : 'none';
+      document.getElementById('fixedControls').style.display = currentPollingMode === 'fixed' ? 'block' : 'none';
+
+      if (ps.window_before_mins !== undefined) document.getElementById('cfgBeforeMins').value = String(ps.window_before_mins);
+      if (ps.window_after_mins !== undefined) document.getElementById('cfgAfterMins').value = String(ps.window_after_mins);
+      if (ps.active_interval_secs !== undefined) document.getElementById('cfgActiveSecs').value = String(ps.active_interval_secs);
+      if (ps.idle_interval_secs !== undefined) document.getElementById('cfgIdleSecs').value = String(ps.idle_interval_secs);
+      if (ps.early_exit_on_complete !== undefined) document.getElementById('cfgEarlyExit').checked = Boolean(ps.early_exit_on_complete);
+
+      document.querySelectorAll('#fixedControls .btn-timing').forEach(b => {
+        b.classList.toggle('active', b.innerText === fixedLbl);
+      });
+    }
 
     const ws = data.window_status || {};
     const targetSecs = ws.target_poll_seconds || 60;
@@ -3068,7 +4832,7 @@ WIDGET_HTML = """<!DOCTYPE html>
     isIdleMode = (!isOfflineMode && currentPollingMode === 'dynamic' && !isExpectationWindow);
     nextWindowStartMs = (ws.next_window_start_epoch || 0) * 1000;
     currentScanSecs = targetSecs;
-    scanRemainingSecs = targetSecs;
+    nextScanEpochMs = Date.now() + targetSecs * 1000;
     hasHydratedTimer = true;
     renderCountdownText();
 
@@ -3086,13 +4850,15 @@ WIDGET_HTML = """<!DOCTYPE html>
 
     // Hydrate Sync Info
     const si = data.sync_info || {};
-    if (document.getElementById('cfgSyncEnabled')) {
-      document.getElementById('cfgSyncEnabled').checked = Boolean(si.enabled !== false);
+    if (document.getElementById('syncCountTag')) {
+      if (!isSettingsOpen && document.getElementById('cfgSyncEnabled')) {
+        document.getElementById('cfgSyncEnabled').checked = Boolean(si.enabled !== false);
+      }
       document.getElementById('syncCountTag').innerText = `${si.recorded_count || 0} saved`;
     }
 
     // Hydrate Startup Setting
-    if (data.startup_enabled !== undefined && document.getElementById('cfgStartAtBoot')) {
+    if (!isSettingsOpen && data.startup_enabled !== undefined && document.getElementById('cfgStartAtBoot')) {
       const enabled = Boolean(data.startup_enabled);
       document.getElementById('cfgStartAtBoot').checked = enabled;
       const tag = document.getElementById('startupStatusTag');
@@ -3101,30 +4867,50 @@ WIDGET_HTML = """<!DOCTYPE html>
 
     // Hydrate Persistent UI Settings (Opacity, Sound, Pin, Compact)
     const ui = data.ui_settings || {};
-    if (ui.opacity !== undefined) {
+    if (!isSettingsOpen && ui.opacity !== undefined) {
       changeOpacity(ui.opacity, true);
     }
     if (ui.sound_enabled !== undefined) {
       applySoundUI(Boolean(ui.sound_enabled));
     }
-    if (ui.notify_new_synop !== undefined) {
+    if (!isSettingsOpen && ui.notify_new_synop !== undefined) {
       isNotifyNewEnabled = Boolean(ui.notify_new_synop);
       const notifyEl = document.getElementById('cfgNotifyNewSynop');
       if (notifyEl) notifyEl.checked = isNotifyNewEnabled;
+    }
+    if (!isSettingsOpen && ui.auto_check_updates !== undefined) {
+      autoCheckUpdatesEnabled = Boolean(ui.auto_check_updates);
+      const updEl = document.getElementById('cfgAutoUpdate');
+      if (updEl) updEl.checked = autoCheckUpdatesEnabled;
+    }
+    if (!isSettingsOpen && ui.auto_install_updates !== undefined) {
+      autoInstallUpdatesEnabled = Boolean(ui.auto_install_updates);
+      const instEl = document.getElementById('cfgAutoInstallUpdate');
+      if (instEl) instEl.checked = autoInstallUpdatesEnabled;
+    }
+    if (data.app_version && document.getElementById('appVersionTag')) {
+      document.getElementById('appVersionTag').innerText = `v${data.app_version}`;
+    }
+    if (data.share_url && document.getElementById('shareUrlPreview')) {
+      shareAppUrl = data.share_url;
+      document.getElementById('shareUrlPreview').innerText = shareAppUrl;
     }
     if (ui.is_pinned !== undefined) {
       isPinned = Boolean(ui.is_pinned);
       const pinBtn = document.getElementById('btnPin');
       if (pinBtn) {
         pinBtn.classList.toggle('active', isPinned);
-        pinBtn.innerText = isPinned ? '📌' : '📍';
+        pinBtn.title = isPinned ? 'Always on Top: ON' : 'Always on Top: OFF';
       }
     }
     if (ui.is_compact !== undefined) {
       isCompact = Boolean(ui.is_compact);
       document.body.classList.toggle('compact-mode', isCompact);
       const cmpBtn = document.getElementById('btnCompact');
-      if (cmpBtn) cmpBtn.innerText = isCompact ? '🗖' : '🗕';
+      if (cmpBtn) {
+        cmpBtn.classList.toggle('compact-active', isCompact);
+        cmpBtn.title = isCompact ? 'Expand Full Grid' : 'Minimize to Status Mini-Widget';
+      }
     }
   }
 
@@ -3137,10 +4923,11 @@ WIDGET_HTML = """<!DOCTYPE html>
         document.getElementById('cfgStartAtBoot').checked = actual;
         if (tag) tag.innerText = actual ? 'Enabled' : 'Disabled';
         if (!res.success) {
-          alert('Could not update Windows Startup registry setting.');
+          showToast('Could not update Windows Startup registry setting.', true);
         }
       } catch (e) {
         console.error('Startup toggle error:', e);
+        showToast('Could not update Windows Startup registry setting.', true);
       }
     }
   }
@@ -3174,7 +4961,7 @@ WIDGET_HTML = """<!DOCTYPE html>
       b.classList.toggle('active', b.innerText === label);
     });
     currentScanSecs = secs;
-    scanRemainingSecs = secs;
+    nextScanEpochMs = Date.now() + secs * 1000;
     if (window.pywebview && window.pywebview.api) {
       await window.pywebview.api.save_polling_settings(JSON.stringify({ mode: 'fixed', fixed_interval_secs: secs }));
       triggerRefresh();
@@ -3194,10 +4981,16 @@ WIDGET_HTML = """<!DOCTYPE html>
   function renderData(data) {
     if (!data || !data.success) return;
     lastData = data;
-    stationsOrder = (data.stations || []).map(s => s.id);
+    if (!isSettingsOpen || stationsOrder.length === 0) {
+      stationsOrder = (data.stations || []).map(s => s.id);
+    }
     hydratePollingAndSyncUI(data);
 
     const isOffline = Boolean(data.is_offline);
+    if (wasOfflineForUpdate && !isOffline && autoCheckUpdatesEnabled) {
+      setTimeout(() => checkUpdatesNow(true), 2000);
+    }
+    wasOfflineForUpdate = isOffline;
     const pulseDot = document.getElementById('livePulseDot');
     if (pulseDot) {
       pulseDot.classList.toggle('offline', isOffline);
@@ -3210,8 +5003,8 @@ WIDGET_HTML = """<!DOCTYPE html>
       offlineBanner.classList.toggle('show', isOffline);
       if (isOffline && offlineBannerText) {
         offlineBannerText.innerText = data.source === 'Offline (Last Cached)'
-          ? '📡 No Internet · Showing Last Cached Data'
-          : '📡 No Internet · Waiting to Connect';
+          ? 'No Internet · Showing Last Cached Data'
+          : 'No Internet · Waiting to Connect';
       }
     }
 
@@ -3223,16 +5016,37 @@ WIDGET_HTML = """<!DOCTYPE html>
 
     if (alerts.length > 0) {
       const topAlert = alerts[0];
-      currentAlertSig = alerts.map(a => `${a.station_id}:${a.hour}:${a.status}`).join('|');
-      bannerText.innerText = `⚠️ ${topAlert.station_name} sent Late Synop (${topAlert.hour.slice(0,2)}Z)`;
+      const nextKeys = new Set(alerts.map(a => `${a.station_id}:${a.hour}:${a.status}`));
+      for (const oldKey of acknowledgedAlertKeys) {
+        if (!nextKeys.has(oldKey)) {
+          acknowledgedAlertKeys.delete(oldKey);
+        }
+      }
+      activeAlertKeys = nextKeys;
+
+      const name = topAlert.station_name || topAlert.station_id;
+      const hh = String(topAlert.hour || '').slice(0, 2);
+      let msg = `${name} sent Late Synop (${hh}Z)`;
+      if (topAlert.status === 'MISSING') {
+        msg = `${name} (${hh}Z) Missing`;
+      } else if (topAlert.status === 'LATE_OVERDUE') {
+        msg = `${name} (${hh}Z) Overdue`;
+      }
+      if (alerts.length > 1) {
+        msg += ` +${alerts.length - 1} more`;
+      }
+      bannerText.innerText = msg;
       banner.classList.add('show');
-      if (currentAlertSig !== acknowledgedAlertSig) {
+
+      if (hasUnacknowledgedAlerts()) {
         urgentRinging = true;
         startContinuousAlert();
+      } else {
+        stopContinuousAlert();
       }
     } else {
-      currentAlertSig = null;
-      acknowledgedAlertSig = null;
+      activeAlertKeys.clear();
+      acknowledgedAlertKeys.clear();
       stopContinuousAlert();
       banner.classList.remove('show');
     }
@@ -3275,8 +5089,6 @@ WIDGET_HTML = """<!DOCTYPE html>
     let okStations = 0, earlyStations = 0, pendingStations = 0, lateStations = 0, missingStations = 0, sanityStations = 0;
     let boxesHtml = '';
 
-    const escHtml = (v) => String(v || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-
     data.stations.forEach(st => {
       const slots = st.slots || [];
       const sanityFlags = (!st.offline && !isOffline) ? (st.sanity_flags || []) : [];
@@ -3293,7 +5105,8 @@ WIDGET_HTML = """<!DOCTYPE html>
         else if (slot.status === 'MISSING') { missingCount++; expectedCount++; dotCls = 'ms-missing'; }
         else if (slot.status === 'NOT_SCHEDULED') { dotCls = 'ms-not-scheduled'; }
 
-        dotsHtml += `<span class="mini-slot ${dotCls}" title="${slot.hour.slice(0,2)}Z: ${escHtml(slot.badge_text)}"></span>`;
+        const hrLabel = escHtml((slot.hour || '').slice(0, 2));
+        dotsHtml += `<span class="mini-slot ${dotCls}" title="${hrLabel}Z: ${escHtml(slot.badge_text)}"></span>`;
       });
 
       let boxCls = 'box-ok';
@@ -3323,8 +5136,8 @@ WIDGET_HTML = """<!DOCTYPE html>
       } else if (hasSanityFlag) {
         boxCls = 'box-sanity';
         tagCls = 'tag-sanity';
-        tagText = sanityFlags.length > 1 ? `⚠ ${sanityFlags.length} TYPO` : '⚠ TYPO';
-      } else if (earlyCount > 0) {
+        tagText = sanityFlags.length > 1 ? `${ICON_WARN_10}<span>${sanityFlags.length} TYPO</span>` : `${ICON_WARN_10}<span>TYPO</span>`;
+      } else if (earlyCount > 0 && onTimeCount === 0) {
         boxCls = 'box-early';
         tagCls = 'tag-early';
         tagText = `${earlyCount} EARLY`;
@@ -3337,26 +5150,29 @@ WIDGET_HTML = """<!DOCTYPE html>
       const countText = st.offline ? '--' : (expectedCount > 0 ? `${receivedTotal}/${expectedCount}` : '0/0');
       const sanityMsg = hasSanityFlag ? sanityFlags.map(f => f.message).join(' | ') : '';
       const boxTitle = hasSanityFlag
-        ? `${st.name} (${st.id}) - ⚠ ${sanityMsg}`
+        ? `${st.name} (${st.id}) - [Typo] ${sanityMsg}`
         : `${st.name} (${st.id}) - Click for details`;
       const showMiniSanityPill = hasSanityFlag && boxCls !== 'box-sanity';
       const sanityPillHtml = showMiniSanityPill
-        ? `<span class="box-sanity-pill" title="${escHtml(sanityMsg)}">⚠</span>`
+        ? `<span class="box-sanity-pill" title="${escHtml(sanityMsg)}">${ICON_WARN_10}</span>`
         : '';
+      const statusHtml = boxCls === 'box-ok'
+        ? '<span class="tag-ok-dot" title="All cycles on time"></span>'
+        : `<span class="box-status-tag ${tagCls}">${tagText}</span>`;
 
       boxesHtml += `
-        <div class="station-box ${boxCls}" onclick="openDrilldown('${st.id}')" title="${escHtml(boxTitle)}">
+        <div class="station-box ${boxCls}" data-station-id="${escHtml(st.id)}" title="${escHtml(boxTitle)}">
           <div class="box-top">
             <span class="box-id-wrap">
-              <span class="box-id">${st.id}</span>
+              <span class="box-id">${escHtml(st.id)}</span>
               ${sanityPillHtml}
             </span>
-            <span class="box-status-tag ${tagCls}">${tagText}</span>
+            ${statusHtml}
           </div>
           <div class="box-name">${escHtml(st.name)}</div>
           <div class="box-bottom">
             <div class="box-dots">${dotsHtml}</div>
-            <span class="box-count">${countText}</span>
+            <span class="box-count">${escHtml(countText)}</span>
           </div>
         </div>
       `;
@@ -3367,7 +5183,7 @@ WIDGET_HTML = """<!DOCTYPE html>
     const legendEl = document.getElementById('legendCounts');
     if (legendEl) {
       if (isOffline && data.stations.every(s => s.offline)) {
-        legendEl.innerHTML = `<span class="legend-item" style="color:#94A3B8;">📡 Offline · Waiting for Network</span>`;
+        legendEl.innerHTML = `<span class="legend-item" style="color:#94A3B8;">${ICON_WIFI_OFF_11}<span>Offline · Waiting for Network</span></span>`;
       } else {
         const secondSlot = pendingStations > 0
           ? `<span class="legend-item"><span class="legend-dot dot-wait"></span>${pendingStations} Wait</span>`
@@ -3454,7 +5270,6 @@ WIDGET_HTML = """<!DOCTYPE html>
 
     const slots = st.slots || [];
     const sanityFlags = st.sanity_flags || [];
-    const escHtml = (v) => String(v || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
     let onTimeCount = 0, earlyCount = 0, pendingCount = 0, lateCount = 0, missingCount = 0;
     slots.forEach(slot => {
       if (slot.status === 'ON_TIME') onTimeCount++;
@@ -3478,9 +5293,9 @@ WIDGET_HTML = """<!DOCTYPE html>
       badgeEl.innerText = `${pendingCount} WAITING`;
       badgeEl.className = 'feed-status-badge badge-wait';
     } else if (sanityFlags.length > 0 && !isOfflineMode) {
-      badgeEl.innerText = `⚠ ${sanityFlags.length} TYPO`;
+      badgeEl.innerHTML = `${ICON_WARN_10}<span>${sanityFlags.length} TYPO</span>`;
       badgeEl.className = 'feed-status-badge badge-sanity';
-    } else if (earlyCount > 0) {
+    } else if (earlyCount > 0 && onTimeCount === 0) {
       badgeEl.innerText = `${earlyCount} EARLY`;
       badgeEl.className = 'feed-status-badge badge-early';
     } else {
@@ -3490,21 +5305,47 @@ WIDGET_HTML = """<!DOCTYPE html>
 
     const summaryEl = document.getElementById('ddSummaryBar');
     if (summaryEl) {
+      const hasNonOk = pendingCount > 0 || sanityFlags.length > 0 || earlyCount > 0 || lateCount > 0 || missingCount > 0;
+      const chipsHtml = [
+        (onTimeCount > 0 || !hasNonOk) ? `<span class="dd-chip badge-on-time">${onTimeCount} OK</span>` : '',
+        pendingCount > 0 ? `<span class="dd-chip badge-wait">${pendingCount} Wait</span>` : '',
+        sanityFlags.length > 0 ? `<span class="dd-chip badge-sanity">${ICON_WARN_10}<span>${sanityFlags.length} Typo</span></span>` : '',
+        earlyCount > 0 ? `<span class="dd-chip badge-early">${earlyCount} Early</span>` : '',
+        lateCount > 0 ? `<span class="dd-chip badge-late">${lateCount} Late</span>` : '',
+        missingCount > 0 ? `<span class="dd-chip badge-missing">${missingCount} Miss</span>` : '',
+      ].filter(Boolean).join('');
       summaryEl.innerHTML = `
-        <div class="dd-stat-chips">
-          <span class="dd-chip badge-on-time">${onTimeCount} OK</span>
-          ${pendingCount > 0 ? `<span class="dd-chip badge-wait">${pendingCount} Wait</span>` : ''}
-          ${sanityFlags.length > 0 ? `<span class="dd-chip badge-sanity">⚠ ${sanityFlags.length} Typo</span>` : ''}
-          <span class="dd-chip badge-early">${earlyCount} Early</span>
-          <span class="dd-chip badge-late">${lateCount} Late</span>
-          <span class="dd-chip badge-missing">${missingCount} Miss</span>
-        </div>
-        <span>${lastData.source || 'Live'}</span>
+        <div class="dd-stat-chips">${chipsHtml}</div>
+        <span>${escHtml(lastData.source || 'Live')}</span>
       `;
     }
 
     const feedEl = document.getElementById('drilldownFeed');
     let feedHtml = '';
+
+    if (st.next_day_00z && st.next_day_00z.raw_synop) {
+      const nd = st.next_day_00z;
+      const ndDelta = (nd.delta_minutes !== null && nd.delta_minutes !== undefined)
+        ? ` (${nd.delta_minutes >= 0 ? '+' : ''}${nd.delta_minutes}m)`
+        : '';
+      const ndTiming = nd.filing_time ? `Filed ${nd.filing_time}${ndDelta}` : `Pre-midnight early 00Z${ndDelta}`;
+      feedHtml += `
+        <div class="feed-card card-early">
+          <div class="feed-card-top">
+            <div class="feed-obs-time">
+              <span class="feed-hour-chip">00Z</span>
+              <span>${escHtml(nd.date_utc || 'Next Day')} 00:00 UTC (Early)</span>
+            </div>
+            <span class="feed-status-badge badge-early">EARLY 00Z</span>
+          </div>
+          <div class="feed-meta-row">
+            <span>${escHtml(ndTiming)}</span>
+            <span style="color: var(--accent-sky); font-weight: 600;">Next Cycle</span>
+          </div>
+          <div class="feed-raw-text">${escHtml(nd.raw_synop)}</div>
+        </div>
+      `;
+    }
 
     sanityFlags.forEach(flag => {
       const bltTag = [flag.bulletin_id, flag.seq_num ? `Seq ${flag.seq_num}` : ''].filter(Boolean).join(' · ') || 'AMSS GTS';
@@ -3512,7 +5353,7 @@ WIDGET_HTML = """<!DOCTYPE html>
         <div class="feed-card card-sanity">
           <div class="feed-card-top">
             <div class="feed-obs-time">
-              <span class="feed-hour-chip">⚠ ${escHtml(flag.label || 'SYN')}</span>
+              <span class="feed-hour-chip">${ICON_WARN_10}<span>${escHtml(flag.label || 'SYN')}</span></span>
               <span>Sanity Mistake (${escHtml(flag.header_timestamp || '')})</span>
             </div>
             <span class="feed-status-badge badge-sanity">EXCLUDED FROM SLA</span>
@@ -3561,37 +5402,79 @@ WIDGET_HTML = """<!DOCTYPE html>
         timingInfo = 'Not received within +30m SLA';
       }
 
-      feedHtml += `
-        <div class="feed-card ${cardClass}">
-          <div class="feed-card-top">
-            <div class="feed-obs-time">
-              <span class="feed-hour-chip">${slot.label}</span>
-              <span>${slot.hour.slice(0,2)}:00 UTC</span>
+      const isSlimAwaiting = !slot.received && (slot.status === 'AWAITING' || slot.status === 'NOT_SCHEDULED');
+      if (isSlimAwaiting) {
+        feedHtml += `
+          <div class="feed-card feed-card-compact ${cardClass}">
+            <div class="feed-card-top">
+              <div class="feed-obs-time">
+                <span class="feed-hour-chip">${escHtml(slot.label)}</span>
+                <span>${escHtml((slot.hour || '').slice(0,2))}:00 UTC</span>
+              </div>
+              <span class="feed-status-badge ${badgeClass}">${escHtml(slot.badge_text)}</span>
             </div>
-            <span class="feed-status-badge ${badgeClass}">${slot.badge_text}</span>
           </div>
-          <div class="feed-meta-row">
-            <span>${timingInfo}</span>
-            <span style="color: var(--accent-sky); font-weight: 600;">${transLabel}</span>
+        `;
+      } else {
+        feedHtml += `
+          <div class="feed-card ${cardClass}">
+            <div class="feed-card-top">
+              <div class="feed-obs-time">
+                <span class="feed-hour-chip">${escHtml(slot.label)}</span>
+                <span>${escHtml((slot.hour || '').slice(0,2))}:00 UTC</span>
+              </div>
+              <span class="feed-status-badge ${badgeClass}">${escHtml(slot.badge_text)}</span>
+            </div>
+            <div class="feed-meta-row">
+              <span>${escHtml(timingInfo)}</span>
+              <span style="color: var(--accent-sky); font-weight: 600;">${escHtml(transLabel)}</span>
+            </div>
+            <div class="feed-raw-text">${escHtml(rawSynop)}</div>
           </div>
-          <div class="feed-raw-text">${rawSynop}</div>
-        </div>
-      `;
+        `;
+      }
     });
 
     feedEl.innerHTML = feedHtml;
   }
 
-  function copyLatestSynop() {
+  async function copyLatestSynop() {
     if (!activeDrilldownId || !lastData) return;
     const st = lastData.stations.find(s => String(s.id) === String(activeDrilldownId));
     if (!st) return;
     const receivedSlot = [...(st.slots || [])].reverse().find(s => s.received && s.raw_synop);
-    if (receivedSlot && receivedSlot.raw_synop) {
-      navigator.clipboard.writeText(receivedSlot.raw_synop);
-      alert('Latest AAXX copied to clipboard!');
-    } else {
-      alert('No received AAXX report available to copy.');
+    if (!receivedSlot || !receivedSlot.raw_synop) {
+      showToast('No received AAXX report available to copy.', true);
+      return;
+    }
+    const text = receivedSlot.raw_synop;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        showToast('Latest AAXX copied to clipboard!');
+        return;
+      }
+      throw new Error('Clipboard API unavailable');
+    } catch (err) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        if (ok) {
+          showToast('Latest AAXX copied to clipboard!');
+        } else {
+          showToast('Failed to copy AAXX to clipboard.', true);
+        }
+      } catch (fallbackErr) {
+        console.error('Clipboard copy failed:', err, fallbackErr);
+        showToast('Failed to copy AAXX to clipboard.', true);
+      }
     }
   }
 
@@ -3599,6 +5482,7 @@ WIDGET_HTML = """<!DOCTYPE html>
   // Settings Overlay & Station Re-ordering
   // --------------------------------------------------------------------------
   function openSettings() {
+    isSettingsOpen = true;
     document.getElementById('viewMatrix').style.display = 'none';
     document.getElementById('viewDrilldown').style.display = 'none';
     document.getElementById('viewSettings').style.display = 'flex';
@@ -3606,6 +5490,7 @@ WIDGET_HTML = """<!DOCTYPE html>
   }
 
   function closeSettings() {
+    isSettingsOpen = false;
     document.getElementById('viewSettings').style.display = 'none';
     if (activeDrilldownId) {
       document.getElementById('viewDrilldown').style.display = 'flex';
@@ -3624,10 +5509,10 @@ WIDGET_HTML = """<!DOCTYPE html>
       if (!st) return;
       html += `
         <div class="reorder-item">
-          <span><strong>${st.id}</strong> ${st.name}</span>
+          <span><strong>${escHtml(st.id)}</strong> ${escHtml(st.name)}</span>
           <div class="reorder-btns">
-            <button class="btn-shift" onclick="moveStation(${idx}, -1)" ${idx === 0 ? 'disabled' : ''}>▲</button>
-            <button class="btn-shift" onclick="moveStation(${idx}, 1)" ${idx === stationsOrder.length - 1 ? 'disabled' : ''}>▼</button>
+            <button class="btn-shift" data-idx="${idx}" data-dir="-1" title="Move Up" ${idx === 0 ? 'disabled' : ''}>${ICON_CHEVRON_UP}</button>
+            <button class="btn-shift" data-idx="${idx}" data-dir="1" title="Move Down" ${idx === stationsOrder.length - 1 ? 'disabled' : ''}>${ICON_CHEVRON_DOWN}</button>
           </div>
         </div>
       `;
@@ -3658,8 +5543,9 @@ WIDGET_HTML = """<!DOCTYPE html>
       stationsOrder.sort((a, b) => {
         const sa = lastData.stations.find(s => s.id === a);
         const sb = lastData.stations.find(s => s.id === b);
-        const aAlert = sa && (sa.slots || []).some(s => s.status === 'LATE' || s.status === 'MISSING');
-        const bAlert = sb && (sb.slots || []).some(s => s.status === 'LATE' || s.status === 'MISSING');
+        const alertStatuses = new Set(['LATE', 'VERY_LATE', 'LATE_OVERDUE', 'MISSING']);
+        const aAlert = sa && (sa.slots || []).some(s => alertStatuses.has(s.status));
+        const bAlert = sb && (sb.slots || []).some(s => alertStatuses.has(s.status));
         return (bAlert ? 1 : 0) - (aAlert ? 1 : 0);
       });
     }
@@ -3671,13 +5557,14 @@ WIDGET_HTML = """<!DOCTYPE html>
       try {
         const res = await window.pywebview.api.reorder_stations(JSON.stringify(stationsOrder));
         if (res) {
-          alert('Station order persisted successfully!');
+          showToast('Station order persisted successfully!');
           triggerRefresh();
         } else {
-          alert('Failed to persist station order.');
+          showToast('Failed to persist station order.', true);
         }
       } catch(e) {
         console.error(e);
+        showToast('Failed to persist station order.', true);
       }
     }
   }
@@ -3685,52 +5572,59 @@ WIDGET_HTML = """<!DOCTYPE html>
   // --------------------------------------------------------------------------
   // Python Bridge Actions
   // --------------------------------------------------------------------------
+  let isFetchingData = false;
+
   async function loadData() {
+    if (isFetchingData) return;
+    isFetchingData = true;
     const spinner = document.getElementById('activePollSpinner');
     if (spinner) spinner.classList.add('fetching');
-    if (window.pywebview && window.pywebview.api) {
-      try {
+    try {
+      if (window.pywebview && window.pywebview.api) {
         const raw = await window.pywebview.api.get_data();
         const data = JSON.parse(raw);
         renderData(data);
-      } catch (e) {
-        console.error('Failed to load data:', e);
       }
+    } catch (e) {
+      console.error('Failed to load data:', e);
+    } finally {
+      isFetchingData = false;
+      if (spinner) spinner.classList.remove('fetching');
     }
-    if (spinner) spinner.classList.remove('fetching');
   }
 
   async function triggerRefresh() {
+    if (isFetchingData) return;
+    isFetchingData = true;
     const btn = document.getElementById('btnRefresh');
     const spinner = document.getElementById('activePollSpinner');
     btn.classList.add('rotating');
     if (spinner) spinner.classList.add('fetching');
-    scanRemainingSecs = currentScanSecs;
-    if (window.pywebview && window.pywebview.api) {
-      try {
+    nextScanEpochMs = Date.now() + currentScanSecs * 1000;
+    try {
+      if (window.pywebview && window.pywebview.api) {
         const raw = await window.pywebview.api.refresh_now();
         const data = JSON.parse(raw);
         renderData(data);
-      } catch (e) {
-        console.error('Refresh error:', e);
       }
+    } catch (e) {
+      console.error('Refresh error:', e);
+    } finally {
+      isFetchingData = false;
+      setTimeout(() => {
+        btn.classList.remove('rotating');
+        if (spinner) spinner.classList.remove('fetching');
+      }, 600);
     }
-    setTimeout(() => {
-      btn.classList.remove('rotating');
-      if (spinner) spinner.classList.remove('fetching');
-    }, 600);
   }
 
   async function togglePin() {
     if (window.pywebview && window.pywebview.api) {
       isPinned = await window.pywebview.api.toggle_pin();
       const btn = document.getElementById('btnPin');
-      if (isPinned) {
-        btn.classList.add('active');
-        btn.innerText = '📌';
-      } else {
-        btn.classList.remove('active');
-        btn.innerText = '📍';
+      if (btn) {
+        btn.classList.toggle('active', isPinned);
+        btn.title = isPinned ? 'Always on Top: ON' : 'Always on Top: OFF';
       }
     }
   }
@@ -3740,13 +5634,27 @@ WIDGET_HTML = """<!DOCTYPE html>
       isCompact = await window.pywebview.api.toggle_compact();
       document.body.classList.toggle('compact-mode', isCompact);
       const btn = document.getElementById('btnCompact');
-      btn.innerText = isCompact ? '🗖' : '🗕';
+      if (btn) {
+        btn.classList.toggle('compact-active', isCompact);
+        btn.title = isCompact ? 'Expand Full Grid' : 'Minimize to Status Mini-Widget';
+      }
     }
   }
 
-  function openDashboard() {
+  async function openDashboard() {
     if (window.pywebview && window.pywebview.api) {
-      window.pywebview.api.open_dashboard();
+      try {
+        const raw = await window.pywebview.api.open_dashboard();
+        if (raw && typeof raw === 'string' && raw.startsWith('{')) {
+          const res = JSON.parse(raw);
+          if (res.success === false) {
+            showToast(res.error || 'Could not open Web Dashboard.', true);
+          }
+        }
+      } catch (e) {
+        console.error('openDashboard error:', e);
+        showToast('Could not open Web Dashboard.', true);
+      }
     }
   }
 
@@ -3756,8 +5664,325 @@ WIDGET_HTML = """<!DOCTYPE html>
     }
   }
 
+  // --------------------------------------------------------------------------
+  // OTA Updates & Share with Friends
+  // --------------------------------------------------------------------------
+  function cancelAutoInstallCountdown() {
+    if (autoInstallTimer) {
+      clearInterval(autoInstallTimer);
+      autoInstallTimer = null;
+    }
+    autoInstallCountdown = 0;
+  }
+
+  function applyUpdateStateUI(res) {
+    if (!res) return;
+    latestUpdateInfo = res;
+    const verTag = document.getElementById('appVersionTag');
+    if (verTag && res.current_version) {
+      verTag.innerText = `v${res.current_version}`;
+    }
+    const statusEl = document.getElementById('updateStatusText');
+    const installBtn = document.getElementById('btnInstallUpdate');
+    const banner = document.getElementById('updateBanner');
+    const bannerText = document.getElementById('updateBannerText');
+    const miniBar = document.getElementById('miniStatusBar');
+
+    if (res.update_available) {
+      const verLabel = res.tag_name || `v${res.latest_version}`;
+      const isStaged = Boolean(stagedUpdateTag && stagedUpdateTag === verLabel);
+      if (miniBar) {
+        miniBar.classList.add('has-update');
+        miniBar.title = `Update ${verLabel} available · Double-click or click expand`;
+      }
+      if (statusEl) {
+        if (isStaged) {
+          statusEl.innerText = `Update ${verLabel} downloaded & verified. Ready to restart.`;
+        } else {
+          statusEl.innerText = res.is_frozen
+            ? `Update ${verLabel} ready to install.`
+            : `Update ${verLabel} available on GitHub Releases.`;
+        }
+        statusEl.style.color = '#7DD3FC';
+      }
+      if (installBtn) {
+        installBtn.style.display = 'inline-flex';
+        const span = installBtn.querySelector('span');
+        if (span) span.innerText = isStaged ? `Restart & Install ${verLabel}` : (res.is_frozen ? `Install ${verLabel}` : `Download ${verLabel}`);
+      }
+      if (banner && dismissedUpdateTag !== verLabel && !autoInstallTimer) {
+        if (bannerText) bannerText.innerText = isStaged ? `Update ${verLabel} ready` : `Update ${verLabel} available`;
+        const bCta = document.getElementById('btnBannerUpdate');
+        if (bCta) bCta.innerText = isStaged ? 'Restart' : (res.is_frozen ? 'Update' : 'Get');
+        banner.classList.add('show');
+      }
+    } else {
+      cancelAutoInstallCountdown();
+      if (miniBar) {
+        miniBar.classList.remove('has-update');
+        miniBar.title = 'Drag to move · Double-click or click expand';
+      }
+      if (banner) banner.classList.remove('show');
+      if (installBtn) installBtn.style.display = 'none';
+      if (statusEl) {
+        if (res.status === 'no_releases') {
+          statusEl.innerText = `Up to date (v${res.current_version} · no public releases yet).`;
+          statusEl.style.color = 'var(--text-secondary)';
+        } else if (res.success) {
+          statusEl.innerText = `Up to date (v${res.current_version} is latest).`;
+          statusEl.style.color = '#34D399';
+        } else {
+          statusEl.innerText = res.error || 'Could not check for updates.';
+          statusEl.style.color = '#FCA5A5';
+        }
+      }
+    }
+  }
+
+  async function triggerAutoStageAndCountdown(res) {
+    if (!res || !res.update_available || !res.is_frozen || !res.download_url) return;
+    const verLabel = res.tag_name || `v${res.latest_version}`;
+    if (dismissedUpdateTag === verLabel || isInstallingUpdate) return;
+    if (!(window.pywebview && window.pywebview.api && window.pywebview.api.stage_update)) return;
+
+    const statusEl = document.getElementById('updateStatusText');
+    if (statusEl) {
+      statusEl.innerText = `Downloading ${verLabel} in background...`;
+      statusEl.style.color = '#7DD3FC';
+    }
+    try {
+      const stageRaw = await window.pywebview.api.stage_update(res.download_url, res.expected_sha256 || '');
+      const stageRes = JSON.parse(stageRaw);
+      if (!stageRes.success) return;
+      stagedUpdateTag = verLabel;
+      applyUpdateStateUI(res);
+      if (dismissedUpdateTag === verLabel || !autoInstallUpdatesEnabled) return;
+
+      cancelAutoInstallCountdown();
+      autoInstallCountdown = 8;
+      const banner = document.getElementById('updateBanner');
+      const bannerText = document.getElementById('updateBannerText');
+      const bCta = document.getElementById('btnBannerUpdate');
+      if (banner && bannerText && bCta) {
+        bannerText.innerText = `Applying ${verLabel} in ${autoInstallCountdown}s`;
+        bCta.innerText = 'Now';
+        banner.classList.add('show');
+      }
+      autoInstallTimer = setInterval(async () => {
+        autoInstallCountdown -= 1;
+        if (autoInstallCountdown <= 0) {
+          cancelAutoInstallCountdown();
+          if (window.pywebview && window.pywebview.api && window.pywebview.api.apply_staged_update) {
+            await window.pywebview.api.apply_staged_update();
+          }
+          return;
+        }
+        if (bannerText) bannerText.innerText = `Applying ${verLabel} in ${autoInstallCountdown}s`;
+      }, 1000);
+    } catch (e) {
+      console.warn('Background update staging skipped:', e);
+    }
+  }
+
+  async function checkUpdatesNow(isStartup = false) {
+    if (isCheckingUpdates) return;
+    if (!(window.pywebview && window.pywebview.api && window.pywebview.api.check_for_updates)) return;
+    isCheckingUpdates = true;
+    const btn = document.getElementById('btnCheckUpdates');
+    const statusEl = document.getElementById('updateStatusText');
+    if (btn && !isStartup) btn.disabled = true;
+    if (statusEl && !isStartup) {
+      statusEl.innerText = 'Checking GitHub Releases...';
+      statusEl.style.color = 'var(--text-secondary)';
+    }
+    try {
+      const raw = await window.pywebview.api.check_for_updates(!isStartup);
+      const res = JSON.parse(raw);
+      applyUpdateStateUI(res);
+      if (isStartup && res.update_available && res.is_frozen && autoInstallUpdatesEnabled) {
+        triggerAutoStageAndCountdown(res);
+      } else if (!isStartup) {
+        if (res.update_available) {
+          showToast(`Update ${res.tag_name || ''} available!`);
+        } else if (res.success) {
+          showToast('You are on the latest version.');
+        } else {
+          showToast(res.error || 'Update check failed.', true);
+        }
+      }
+    } catch (e) {
+      console.error('Update check failed:', e);
+      if (!isStartup) showToast('Could not check for updates.', true);
+    } finally {
+      isCheckingUpdates = false;
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function installUpdateNow() {
+    if (isInstallingUpdate) return;
+    if (!(window.pywebview && window.pywebview.api && window.pywebview.api.install_update)) return;
+    cancelAutoInstallCountdown();
+    const dlUrl = (latestUpdateInfo && latestUpdateInfo.download_url) || '';
+    const sha = (latestUpdateInfo && latestUpdateInfo.expected_sha256) || '';
+    const relUrl = (latestUpdateInfo && latestUpdateInfo.release_url) || shareAppUrl;
+    const verLabel = (latestUpdateInfo && (latestUpdateInfo.tag_name || `v${latestUpdateInfo.latest_version}`)) || '';
+
+    if (latestUpdateInfo && !latestUpdateInfo.is_frozen) {
+      if (window.pywebview.api.open_external_url) {
+        await window.pywebview.api.open_external_url(relUrl);
+        showToast('Opened GitHub Releases page.');
+      }
+      return;
+    }
+
+    isInstallingUpdate = true;
+    const btn = document.getElementById('btnInstallUpdate');
+    const bCta = document.getElementById('btnBannerUpdate');
+    const statusEl = document.getElementById('updateStatusText');
+    if (btn) btn.disabled = true;
+    if (bCta) { bCta.disabled = true; bCta.innerText = 'Updating...'; }
+    if (statusEl) {
+      statusEl.innerText = stagedUpdateTag === verLabel
+        ? 'Applying verified update...'
+        : 'Downloading & verifying SHA-256...';
+      statusEl.style.color = '#7DD3FC';
+    }
+    try {
+      let raw;
+      if (stagedUpdateTag && stagedUpdateTag === verLabel && window.pywebview.api.apply_staged_update) {
+        raw = await window.pywebview.api.apply_staged_update();
+      } else {
+        raw = await window.pywebview.api.install_update(dlUrl, sha);
+      }
+      const res = JSON.parse(raw);
+      if (res.success) {
+        showToast('Update verified! Restarting widget...');
+      } else if (res.mode === 'source' && window.pywebview.api.open_external_url) {
+        await window.pywebview.api.open_external_url(res.release_url || relUrl);
+        showToast('Opened release page (running from source).');
+      } else {
+        showToast(res.error || 'Update failed.', true);
+        if (statusEl) {
+          statusEl.innerText = res.error || 'Update failed.';
+          statusEl.style.color = '#FCA5A5';
+        }
+      }
+    } catch (e) {
+      console.error('Install update failed:', e);
+      showToast('Update installation failed.', true);
+    } finally {
+      isInstallingUpdate = false;
+      if (btn) btn.disabled = false;
+      if (bCta) { bCta.disabled = false; bCta.innerText = 'Update'; }
+    }
+  }
+
+  function dismissUpdateBanner() {
+    cancelAutoInstallCountdown();
+    if (latestUpdateInfo) {
+      dismissedUpdateTag = latestUpdateInfo.tag_name || `v${latestUpdateInfo.latest_version}` || 'dismissed';
+    } else {
+      dismissedUpdateTag = 'dismissed';
+    }
+    const banner = document.getElementById('updateBanner');
+    if (banner) banner.classList.remove('show');
+    if (latestUpdateInfo) applyUpdateStateUI(latestUpdateInfo);
+  }
+
+  async function toggleAutoCheckUpdates(enabled) {
+    autoCheckUpdatesEnabled = Boolean(enabled);
+    if (window.pywebview && window.pywebview.api && window.pywebview.api.set_auto_check_updates) {
+      await window.pywebview.api.set_auto_check_updates(autoCheckUpdatesEnabled);
+    }
+  }
+
+  async function toggleAutoInstallUpdates(enabled) {
+    autoInstallUpdatesEnabled = Boolean(enabled);
+    if (!autoInstallUpdatesEnabled) {
+      cancelAutoInstallCountdown();
+    }
+    if (window.pywebview && window.pywebview.api && window.pywebview.api.set_auto_install_updates) {
+      await window.pywebview.api.set_auto_install_updates(autoInstallUpdatesEnabled);
+    }
+  }
+
+  async function copyTextSafe(text) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+      throw new Error('Clipboard API unavailable');
+    } catch (err) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        return Boolean(ok);
+      } catch (e) {
+        return false;
+      }
+    }
+  }
+
+  async function shareWithFriends() {
+    let msg = shareAppMessage;
+    if (window.pywebview && window.pywebview.api && window.pywebview.api.get_share_info) {
+      try {
+        const info = JSON.parse(await window.pywebview.api.get_share_info());
+        if (info.url) shareAppUrl = info.url;
+        if (info.message) msg = info.message;
+      } catch (e) {}
+    }
+    const ok = await copyTextSafe(msg);
+    if (ok) {
+      showToast('Share link copied! Send it to your friends.');
+    } else {
+      showToast('Could not copy share link.', true);
+    }
+  }
+
+  async function openSharePage() {
+    if (window.pywebview && window.pywebview.api && window.pywebview.api.open_external_url) {
+      await window.pywebview.api.open_external_url(shareAppUrl);
+    } else {
+      window.open(shareAppUrl, '_blank', 'noopener,noreferrer');
+    }
+  }
+
+  document.getElementById('matrixRows').addEventListener('click', (e) => {
+    const box = e.target.closest('.station-box[data-station-id]');
+    if (box) {
+      openDrilldown(box.dataset.stationId);
+    }
+  });
+
+  document.getElementById('reorderList').addEventListener('click', (e) => {
+    const btn = e.target.closest('.btn-shift[data-idx][data-dir]');
+    if (btn && !btn.disabled) {
+      moveStation(parseInt(btn.dataset.idx, 10), parseInt(btn.dataset.dir, 10));
+    }
+  });
+
   window.addEventListener('pywebviewready', () => {
     loadData();
+    setTimeout(() => {
+      if (autoCheckUpdatesEnabled) {
+        checkUpdatesNow(true);
+      }
+    }, 4500);
+    setInterval(() => {
+      if (autoCheckUpdatesEnabled && !isOfflineMode) {
+        checkUpdatesNow(true);
+      }
+    }, 2 * 60 * 60 * 1000);
   });
 </script>
 
@@ -3782,6 +6007,10 @@ def main():
     if ui.get(xk_init) is None or ui.get(yk_init) is None:
         backend_instance.save_ui_settings({xk_init: pos_x, yk_init: pos_y})
 
+    init_scale = get_dpi_scale_for_point(pos_x, pos_y) if os.name == "nt" else 1.0
+    init_logical_x = int(round(pos_x / init_scale))
+    init_logical_y = int(round(pos_y / init_scale))
+
     _widget_window = webview.create_window(
         title="IMD SYNOP SLA Widget",
         html=WIDGET_HTML,
@@ -3789,38 +6018,50 @@ def main():
         width=widget_w,
         height=widget_h,
         min_size=(60, 24),
-        x=pos_x,
-        y=pos_y,
+        x=init_logical_x,
+        y=init_logical_y,
         resizable=False,
         frameless=True,
         easy_drag=False,
         shadow=False,
         on_top=bool(api.is_compact or api.is_pinned),
         transparent=False,
-        background_color="#0F172A",
+        background_color="#14161A",
     )
 
     def _save_pos(*args):
         if time.monotonic() < _suppress_pos_save_until:
             return
+        with _mode_lock:
+            seq_before = _mode_transition_seq
+            is_comp = api.is_compact
         try:
-            if len(args) >= 2 and isinstance(args[0], (int, float)) and isinstance(args[1], (int, float)):
-                x, y = int(round(args[0])), int(round(args[1]))
-            else:
-                pos = get_current_window_pos()
-                if pos is None:
+            if time.monotonic() < _suppress_pos_save_until:
+                return
+            pos = get_current_window_pos()
+            if pos is None and len(args) >= 2 and isinstance(args[0], (int, float)) and isinstance(args[1], (int, float)):
+                pos = (int(round(args[0])), int(round(args[1])))
+            if pos is None:
+                return
+            x, y = pos
+            with _mode_lock:
+                if seq_before != _mode_transition_seq or time.monotonic() < _suppress_pos_save_until:
                     return
-                x, y = pos
-            if x > -30000 and y > -30000:
-                xk, yk = get_mode_pos_keys(api.is_compact)
-                backend_instance.save_ui_settings({xk: x, yk: y})
+                if x > -30000 and y > -30000:
+                    xk, yk = get_mode_pos_keys(is_comp)
+                    backend_instance.save_ui_settings({xk: x, yk: y})
         except Exception:
             pass
 
     _widget_window.events.moved += _save_pos
     _widget_window.events.closing += _save_pos
 
+    _init_state_once = threading.Event()
+
     def _apply_initial_window_state(*_args):
+        if _init_state_once.is_set():
+            return
+        _init_state_once.set()
         target_w = api.compact_width if api.is_compact else api.width
         target_h = api.compact_height if api.is_compact else api.full_height
         for _ in range(40):
@@ -3831,10 +6072,6 @@ def main():
         apply_window_geometry(target_w, target_h, api.is_compact, target_x=pos_x, target_y=pos_y)
         apply_topmost_state(bool(api.is_compact or api.is_pinned), ensure_visible=True)
         api.set_opacity(ui.get("opacity", 88), persist=False)
-
-    _widget_window.events.shown += lambda *_args: threading.Thread(
-        target=_apply_initial_window_state, daemon=True
-    ).start()
 
     webview.start(
         func=_apply_initial_window_state,

@@ -89,7 +89,7 @@ export default function SettingsModal({
 
   const handleSaveStation = async (e) => {
     e.preventDefault();
-    if (!formId || !formName) return;
+    if (!formId || !formName || formHours.length === 0) return;
     setIsSubmitting(true);
     try {
       await onAddOrUpdateStation({
@@ -105,6 +105,22 @@ export default function SettingsModal({
     } finally {
       setIsSubmitting(false);
     }
+  };
+
+  const handleFileUpload = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      const text = event.target?.result;
+      if (typeof text === 'string') {
+        setUploadText(text);
+        setUploadStatus(null);
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
   };
 
   const handleProcessUpload = async () => {
@@ -321,7 +337,7 @@ export default function SettingsModal({
                   )}
                   <button
                     type="submit"
-                    disabled={isSubmitting || !formId || !formName}
+                    disabled={isSubmitting || !formId || !formName || formHours.length === 0}
                     className="px-4 py-1.5 bg-apple-blue hover:bg-apple-blue-dark active:scale-95 text-white text-xs font-semibold rounded-xl shadow-sm transition-all disabled:opacity-50"
                   >
                     {editingStation ? 'Update Station' : 'Add Station'}
@@ -441,6 +457,25 @@ export default function SettingsModal({
                 Load offline or archived AMSS Delhi GTS bulletins to evaluate them against your station watchlist:
               </p>
 
+              {/* File input */}
+              <div className="border-2 border-dashed border-apple-gray-200 dark:border-white/10 rounded-2xl p-5 text-center hover:border-apple-blue/50 transition-all bg-apple-gray-50/50 dark:bg-neutral-800/40">
+                <FileText className="w-7 h-7 text-apple-gray-400 mx-auto mb-2" />
+                <label className="cursor-pointer">
+                  <span className="text-xs font-semibold text-apple-blue hover:underline">
+                    Choose a .txt bulletin file
+                  </span>
+                  <input
+                    type="file"
+                    accept=".txt,.dat,.raw"
+                    onChange={handleFileUpload}
+                    className="hidden"
+                  />
+                </label>
+                <p className="text-[11px] text-apple-gray-400 mt-1">
+                  or paste raw WMO GTS / AAXX text below
+                </p>
+              </div>
+
               <textarea
                 rows={8}
                 value={uploadText}
@@ -450,8 +485,12 @@ export default function SettingsModal({
               />
 
               {uploadStatus && (
-                <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 text-xs flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4" />
+                <div className={`p-3 rounded-xl text-xs font-medium flex items-center gap-2 ${
+                  uploadStatus.startsWith('Error')
+                    ? 'bg-red-50 dark:bg-red-950/60 text-apple-red dark:text-red-300 border border-red-200 dark:border-red-900/60'
+                    : 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300'
+                }`}>
+                  <CheckCircle2 className="w-4 h-4 flex-shrink-0" />
                   {uploadStatus}
                 </div>
               )}

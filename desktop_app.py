@@ -12,7 +12,7 @@ def start_backend():
     from app import app
     uvicorn.run(app, host="127.0.0.1", port=8000, log_level="warning")
 
-def wait_for_server(url="http://127.0.0.1:8000/api/status", timeout=10):
+def wait_for_server(url="http://127.0.0.1:8000/api/status", timeout=20):
     start = time.time()
     while time.time() - start < timeout:
         try:
@@ -55,8 +55,12 @@ def main():
     except Exception as e:
         print(f"Native webview fallback due to: {e}")
         # Fallback to Windows Edge App Mode (Dedicated desktop window)
-        edge_path = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
-        if os.path.exists(edge_path):
+        edge_candidates = [
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        ]
+        edge_path = next((p for p in edge_candidates if os.path.exists(p)), None)
+        if edge_path:
             import subprocess
             cmd = [edge_path, f"--app={app_url}", "--window-size=1280,840"]
             subprocess.run(cmd)

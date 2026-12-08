@@ -26,7 +26,8 @@ export default function App() {
   const [selectedRegion, setSelectedRegion] = useState('ALL');
 
   // Modals & Drawers
-  const [selectedStation, setSelectedStation] = useState(null);
+  const [selectedStationId, setSelectedStationId] = useState(null);
+  const selectedStation = stations.find(s => s.station_id === selectedStationId) || null;
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
 
   // Settings
@@ -52,6 +53,10 @@ export default function App() {
   };
 
   const [isAlarmSilenced, setIsAlarmSilenced] = useState(false);
+  const isAlarmSilencedRef = useRef(isAlarmSilenced);
+  useEffect(() => {
+    isAlarmSilencedRef.current = isAlarmSilenced;
+  }, [isAlarmSilenced]);
   const isFirstLoadRef = useRef(true);
 
   // Fetch data
@@ -79,7 +84,7 @@ export default function App() {
       const currentRed = sData.red_alert_stations || 0;
       
       // On initial launch or whenever red alerts appear/increase, fire critical alert alarm
-      if (currentRed > 0 && !isAlarmSilenced) {
+      if (currentRed > 0 && !isAlarmSilencedRef.current) {
         if (isFirstLoadRef.current || currentRed > prevRedCountRef.current) {
           audioAlert.playAlarm();
         }
@@ -218,6 +223,7 @@ export default function App() {
   const filterCounts = {
     all: stations.length,
     red: stations.filter(s => s.overall_severity === 'red').length,
+    sky: stations.filter(s => s.overall_severity === 'sky').length,
     green: stations.filter(s => s.overall_severity === 'green').length,
     yellow: stations.filter(s => s.overall_severity === 'yellow').length
   };
@@ -269,9 +275,11 @@ export default function App() {
               <button
                 onClick={() => {
                   if (isAlarmSilenced) {
+                    isAlarmSilencedRef.current = false;
                     setIsAlarmSilenced(false);
                     audioAlert.playAlarm();
                   } else {
+                    isAlarmSilencedRef.current = true;
                     setIsAlarmSilenced(true);
                   }
                 }}
@@ -311,7 +319,7 @@ export default function App() {
         ) : (
           <StationGrid
             stations={filteredStations}
-            onSelectStation={(stn) => setSelectedStation(stn)}
+            onSelectStation={(stn) => setSelectedStationId(stn.station_id)}
           />
         )}
 
@@ -325,7 +333,7 @@ export default function App() {
       {/* Slide-over Station Activity Drawer */}
       <StationDrawer
         station={selectedStation}
-        onClose={() => setSelectedStation(null)}
+        onClose={() => setSelectedStationId(null)}
       />
 
       {/* Centralized Settings & Stations Hub Modal */}
