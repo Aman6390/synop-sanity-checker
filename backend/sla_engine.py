@@ -1,3 +1,4 @@
+import calendar
 import math
 import re
 from datetime import datetime, timezone, timedelta
@@ -92,6 +93,29 @@ def _synop_weather_core(text: str) -> str:
     return re.sub(r'\s+555\b.*$', '', t).strip()
 
 
+def _resolve_wmo_datetime(ref_utc: datetime, target_day: int, target_hour: int, target_min: int = 0) -> Optional[datetime]:
+    """Safely resolves WMO day-of-month (YY) across month/year boundaries to the closest date to ref_utc."""
+    best_dt: Optional[datetime] = None
+    best_diff = float("inf")
+    for month_offset in (-1, 0, 1):
+        year = ref_utc.year
+        month = ref_utc.month + month_offset
+        if month < 1:
+            month += 12
+            year -= 1
+        elif month > 12:
+            month -= 12
+            year += 1
+        max_d = calendar.monthrange(year, month)[1]
+        if 1 <= target_day <= max_d and 0 <= target_hour <= 23 and 0 <= target_min <= 59:
+            cand = datetime(year, month, target_day, target_hour, target_min, tzinfo=timezone.utc)
+            diff = abs((cand - ref_utc).total_seconds())
+            if diff < best_diff:
+                best_diff = diff
+                best_dt = cand
+    return best_dt
+
+
 class SLAEngine:
     """
     Evaluates timeliness and SLA status for each synoptic hour per station.
@@ -144,13 +168,28 @@ class SLAEngine:
                 "message": reason,
             })
 
-        # Group received synops by observation_hour skipping stream-flagged future typos (recorded as sanity flags)
+        # Group received synops by observation_hour, filtering & flagging date/header typos first
         synops_by_hour: Dict[str, List[Dict[str, Any]]] = {}
+        tomorrow_utc = current_utc + timedelta(days=1)
+        tomorrow_day = f"{tomorrow_utc.day:02d}"
+        valid_std_hours = set(SYNOPTIC_HOURS)
+
         for s in received_synops:
             h = s.get("observation_hour", "0000")
+            obs_day_raw = s.get("observation_day")
+            obs_day_str = str(obs_day_raw).zfill(2) if (obs_day_raw and str(obs_day_raw).isdigit()) else ""
+
+            if s.get("header_body_mismatch"):
+                _record_sanity_flag(
+                    s,
+                    h,
+                    f"WMO header ({s.get('header_timestamp', '')}) mismatches AAXX {obs_day_str}{h[:2]} observation",
+                    "HEADER_BODY_MISMATCH",
+                )
+                continue
+
             if s.get("is_future_typo"):
-                obs_day = s.get("observation_day")
-                if not obs_day or not str(obs_day).isdigit() or str(obs_day).zfill(2) == today_day:
+                if not obs_day_str or obs_day_str in (today_day, tomorrow_day):
                     ctx_ts = s.get("stream_context_timestamp", "")
                     ctx_txt = f" during ~{ctx_ts[2:4]}:{ctx_ts[4:6]} UTC stream" if len(ctx_ts) == 6 and ctx_ts.isdigit() else ""
                     _record_sanity_flag(
@@ -160,6 +199,43 @@ class SLAEngine:
                         "MISHEADERED_FUTURE_TIME",
                     )
                 continue
+
+            if s.get("is_stale_date_typo"):
+                ctx_ts = s.get("stream_context_timestamp", "")
+                ctx_txt = f" inside {ctx_ts[:2]}/{ctx_ts[2:4]}:{ctx_ts[4:6]} UTC stream" if len(ctx_ts) == 6 and ctx_ts.isdigit() else ""
+                _record_sanity_flag(
+                    s,
+                    h,
+                    f"Stale wrong date ({obs_day_str} {h[:2]}Z) transmitted{ctx_txt}",
+                    "STALE_WRONG_DATE",
+                )
+                continue
+
+            # Check tomorrow/future date typos cleanly across month wrap (whitelist valid 23:15-23:59 UTC early 00Z)
+            if obs_day_str and obs_day_str != today_day and h[:2].isdigit():
+                obs_dt = _resolve_wmo_datetime(current_utc, int(obs_day_str), int(h[:2]), 0)
+                if obs_dt is not None:
+                    ahead_mins = (obs_dt - current_utc).total_seconds() / 60.0
+                    is_valid_premidnight_00z = (h == "0000" and obs_day_str == tomorrow_day and current_utc.hour == 23 and current_utc.minute >= 15)
+                    if ahead_mins > 45 and not is_valid_premidnight_00z:
+                        _record_sanity_flag(
+                            s,
+                            h,
+                            f"Wrong future date ({obs_day_str} {h[:2]}Z) received on {current_utc.strftime('%d %b UTC')}",
+                            "WRONG_FUTURE_DATE",
+                        )
+                        continue
+
+            if h not in valid_std_hours and (not obs_day_str or obs_day_str == today_day):
+                if not s.get("is_nil") and not s.get("is_incomplete"):
+                    _record_sanity_flag(
+                        s,
+                        h,
+                        f"Non-standard SYNOP hour ({obs_day_str or today_day}{h[:2]}) outside 3-hourly schedule",
+                        "NON_STANDARD_HOUR",
+                    )
+                continue
+
             if h not in synops_by_hour:
                 synops_by_hour[h] = []
             synops_by_hour[h].append(s)
@@ -211,7 +287,8 @@ class SLAEngine:
             earliest_valid_dt = slot_time - timedelta(minutes=45)
 
             all_hour_reports = synops_by_hour.get(hour, [])
-            if current_utc < earliest_valid_dt:
+            is_premidnight_00z = (hour == "0000" and current_utc.hour == 23 and current_utc.minute >= 15)
+            if current_utc < earliest_valid_dt and not is_premidnight_00z:
                 # Impossible for a legitimate SYNOP of this future hour to exist >45m ahead
                 for r in all_hour_reports:
                     obs_day = r.get("observation_day")
@@ -225,11 +302,30 @@ class SLAEngine:
                 reports = []
             else:
                 reports = []
+                # Pre-check whether any subsequent required hour today is still missing a report
+                later_unsent_due = False
+                for lh in SYNOPTIC_HOURS:
+                    if lh > hour and lh in required_hours:
+                        l_dt = current_utc.replace(hour=int(lh[:2]), minute=0, second=0, microsecond=0)
+                        if current_utc >= l_dt - timedelta(minutes=15) and not synops_by_hour.get(lh):
+                            later_unsent_due = True
+                            break
+
                 for r in all_hour_reports:
                     obs_day = r.get("observation_day")
-                    if obs_day and str(obs_day).isdigit() and str(obs_day).zfill(2) != expected_day:
+                    target_day_match = expected_day
+                    if is_premidnight_00z and obs_day and str(obs_day).isdigit() and str(obs_day).zfill(2) == tomorrow_day:
+                        target_day_match = tomorrow_day
+                        slot_time = (current_utc + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+                    if obs_day and str(obs_day).isdigit() and str(obs_day).zfill(2) != target_day_match:
                         continue
-                    # Reject reports matching an earlier slot's weather core sent from a later block
+                    if r.get("is_nil"):
+                        _record_sanity_flag(r, hour, f"{hour[:2]}Z station transmitted NIL / NA (no observation)", "NIL_REPORT")
+                        continue
+                    if r.get("is_incomplete"):
+                        _record_sanity_flag(r, hour, f"{hour[:2]}Z incomplete / corrupted SYNOP body", "INCOMPLETE_REPORT")
+                        continue
+
                     core = _synop_weather_core(r.get("raw_text", ""))
                     blk = r.get("block_index")
                     if core and isinstance(blk, int) and core in seen_earlier_cores and blk < seen_earlier_cores[core][0]:
@@ -241,6 +337,21 @@ class SLAEngine:
                             "DUPLICATE_EARLIER_OBS",
                         )
                         continue
+
+                    # Flag stale earlier-hour header reused during a later cycle when slot already has valid data
+                    if reports and not r.get("is_correction") and core != _synop_weather_core(reports[0].get("raw_text", "")) and later_unsent_due:
+                        nb_ts = r.get("stream_neighbor_timestamp", "")
+                        if len(nb_ts) == 6 and nb_ts.isdigit():
+                            nb_dt = _resolve_wmo_datetime(slot_time, int(nb_ts[:2]), int(nb_ts[2:4]), int(nb_ts[4:6]))
+                            if nb_dt and (nb_dt - slot_time).total_seconds() / 60.0 >= 90:
+                                _record_sanity_flag(
+                                    r,
+                                    hour,
+                                    f"New data sent under stale {hour[:2]}Z header during ~{nb_ts[2:4]}:{nb_ts[4:6]} UTC stream",
+                                    "STALE_HOUR_HEADER",
+                                )
+                                continue
+
                     reports.append(r)
                     if core and isinstance(blk, int):
                         prev = seen_earlier_cores.get(core)
@@ -299,14 +410,11 @@ class SLAEngine:
                 # SLA Timeliness: Evaluated on EARLIEST received transmission!
                 # -------------------------------------------------------------
                 ht = earliest_report.get("header_timestamp", "")
-                if len(ht) >= 6:
+                if len(ht) >= 6 and ht[:6].isdigit():
                     t_day = int(ht[:2])
                     t_hour = int(ht[2:4])
                     t_min = int(ht[4:6])
-                    try:
-                        receipt_time = current_utc.replace(day=t_day, hour=t_hour, minute=t_min, second=0, microsecond=0)
-                    except ValueError:
-                        receipt_time = slot_time
+                    receipt_time = _resolve_wmo_datetime(slot_time, t_day, t_hour, t_min) or slot_time
                 else:
                     receipt_time = slot_time
 
