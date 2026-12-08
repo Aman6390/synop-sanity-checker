@@ -236,7 +236,8 @@ class SLAEngine:
         cls,
         station_config: Dict[str, Any],
         received_synops: List[Dict[str, Any]],
-        current_utc: Optional[datetime] = None
+        current_utc: Optional[datetime] = None,
+        observed_arrivals: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         if current_utc is None:
             current_utc = datetime.now(timezone.utc)
@@ -584,9 +585,26 @@ class SLAEngine:
 
                 # -------------------------------------------------------------
                 # SLA Timeliness: Evaluated on EARLIEST received transmission!
+                # If a verified live poller transition proved it arrived >15m
+                # after the synoptic hour, use that live arrival delta so
+                # nominal WMO headers (e.g. 080300 sent at 03:25) score Late.
                 # -------------------------------------------------------------
                 receipt_time = _report_receipt_dt(earliest_report)
                 delta_minutes = (receipt_time - slot_time).total_seconds() / 60.0
+
+                obs_entry = (observed_arrivals or {}).get(hour)
+                if isinstance(obs_entry, dict) and obs_entry.get("verified_live") is True:
+                    obs_delta = obs_entry.get("delta_minutes")
+                    if obs_delta is None and isinstance(obs_entry.get("first_seen_utc"), str):
+                        try:
+                            obs_dt = datetime.fromisoformat(obs_entry["first_seen_utc"])
+                            if obs_dt.tzinfo is None:
+                                obs_dt = obs_dt.replace(tzinfo=timezone.utc)
+                            obs_delta = (obs_dt - slot_time).total_seconds() / 60.0
+                        except ValueError:
+                            obs_delta = None
+                    if isinstance(obs_delta, (int, float)) and obs_delta > 15.0 and delta_minutes <= 15.0:
+                        delta_minutes = float(obs_delta)
 
                 if delta_minutes < 0:
                     status = "EARLY"

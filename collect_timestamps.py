@@ -48,6 +48,7 @@ def collect_timestamps_from_stream(
     stations_cfg: list[Dict[str, Any]],
     timestamps: Dict[str, Dict[str, Any]],
     now_utc: datetime,
+    prev_updated_utc: datetime | None = None,
 ) -> tuple[bool, int]:
     """
     Parses raw GTS bulletin stream, evaluates stations at now_utc, and updates
@@ -85,6 +86,14 @@ def collect_timestamps_from_stream(
             date_str = slot_dt.strftime("%Y-%m-%d")
             key = f"{st_id}_{date_str}_{h}"
             if key not in timestamps:
+                slot_suffix = f"_{date_str}_{h}"
+                prior_slot_entries = any(k.endswith(slot_suffix) for k in timestamps)
+                recent_prior_poll = (
+                    prev_updated_utc is not None
+                    and prev_updated_utc >= (slot_dt - timedelta(minutes=5))
+                    and (now_utc - prev_updated_utc).total_seconds() <= 20 * 60
+                )
+                is_verified = (delta_mins <= 10.0) or prior_slot_entries or recent_prior_poll
                 timestamps[key] = {
                     "station_id": st_id,
                     "station_name": st_cfg.get("name", st_id),
@@ -93,7 +102,8 @@ def collect_timestamps_from_stream(
                     "header_timestamp": earliest_rep.get("header_timestamp", ""),
                     "first_seen_utc": now_utc.isoformat(),
                     "delta_minutes": round(delta_mins, 1),
-                    "source": "github_actions_live",
+                    "verified_live": bool(is_verified),
+                    "source": "github_actions_live" if is_verified else "github_actions_snapshot",
                 }
                 changed = True
                 added_count += 1
@@ -132,7 +142,22 @@ def main() -> int:
         logger.warning(f"AMSS live fetch failed: {e}")
         return 0  # Do not fail workflow on transient AMSS outage
 
-    changed, added_count = collect_timestamps_from_stream(raw_text, stations_cfg, timestamps, now_utc)
+    prev_updated_dt = None
+    if isinstance(shared.get("updated_utc"), str) and shared.get("updated_utc"):
+        try:
+            prev_updated_dt = datetime.fromisoformat(shared["updated_utc"])
+            if prev_updated_dt.tzinfo is None:
+                prev_updated_dt = prev_updated_dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            prev_updated_dt = None
+
+    changed, added_count = collect_timestamps_from_stream(
+        raw_text,
+        stations_cfg,
+        timestamps,
+        now_utc,
+        prev_updated_utc=prev_updated_dt,
+    )
 
     if changed:
         payload = {

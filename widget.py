@@ -137,7 +137,7 @@ DEFAULT_POLLING_SETTINGS = {
     "early_exit_on_complete": True,  # drop to idle as soon as all stations report
 }
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 GITHUB_REPO = "Aman6390/synop-sanity-checker"
 GITHUB_RELEASE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 SHARE_APP_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -361,7 +361,12 @@ class TimestampSyncManager:
                         raise ValueError("Remote sync JSON missing station_timestamps object")
                     with self._lock:
                         for k, v in remote_ts.items():
-                            if self._is_valid_sync_entry(k, v) and k not in self.timestamps:
+                            if not self._is_valid_sync_entry(k, v):
+                                continue
+                            existing = self.timestamps.get(k)
+                            if existing is None or (
+                                v.get("verified_live") is True and not self.is_verified_live_entry(existing)
+                            ):
                                 self.timestamps[k] = dict(v)
                     self.last_remote_fetch = now_utc
             finally:
@@ -371,6 +376,62 @@ class TimestampSyncManager:
         except Exception as e:
             logger.debug(f"Remote timestamp fetch skipped: {e}")
 
+    def is_verified_live_entry(self, entry: Optional[Dict[str, Any]]) -> bool:
+        """
+        Returns True only when a timestamp reflects a real live arrival (observed
+        transitioning from unreceived->received or collected right at the cycle),
+        filtering out late startup backfills and delayed batch cron snapshots.
+        """
+        if not isinstance(entry, dict) or not entry.get("first_seen_utc"):
+            return False
+        if entry.get("verified_live") is False:
+            return False
+        if entry.get("verified_live") is True or entry.get("source") == "amss_live_transition":
+            return True
+
+        source = str(entry.get("source") or "")
+        if source in ("github_actions_snapshot", "amss_retroactive"):
+            return False
+
+        try:
+            delta = float(entry.get("delta_minutes"))
+        except (TypeError, ValueError):
+            return False
+
+        if source == "amss_live_seen":
+            return delta <= 5.0
+
+        if source == "github_actions_live":
+            if delta <= 15.0:
+                return True
+            date_u = str(entry.get("date_utc") or "")
+            hr = str(entry.get("hour") or "")
+            fs_raw = str(entry.get("first_seen_utc") or "")
+            try:
+                fs_dt = datetime.fromisoformat(fs_raw)
+                if fs_dt.tzinfo is None:
+                    fs_dt = fs_dt.replace(tzinfo=timezone.utc)
+            except ValueError:
+                return False
+            same_batch = 0
+            with self._lock:
+                for other in self.timestamps.values():
+                    if not isinstance(other, dict):
+                        continue
+                    if str(other.get("date_utc") or "") == date_u and str(other.get("hour") or "") == hr:
+                        try:
+                            o_dt = datetime.fromisoformat(str(other.get("first_seen_utc") or ""))
+                            if o_dt.tzinfo is None:
+                                o_dt = o_dt.replace(tzinfo=timezone.utc)
+                            if abs((o_dt - fs_dt).total_seconds()) <= 2.0:
+                                same_batch += 1
+                        except ValueError:
+                            continue
+            # If >=3 stations share the exact same >15m timestamp, it was a delayed batch cron run
+            return same_batch < 3
+
+        return delta <= 15.0
+
     def record_if_live(
         self,
         station_id: str,
@@ -379,26 +440,36 @@ class TimestampSyncManager:
         slot_time: datetime,
         now_utc: datetime,
         header_timestamp: str = "",
+        is_live_transition: bool = False,
     ) -> Optional[Dict[str, Any]]:
         key = f"{station_id}_{date_str}_{hour}"
         with self._lock:
-            if key in self.timestamps:
-                return self.timestamps[key]
-            # Only stamp live arrival if now_utc is within [-45m, +120m] of slot_time
+            existing = self.timestamps.get(key)
+            if existing is not None:
+                if self.is_verified_live_entry(existing):
+                    return existing
+                if not is_live_transition:
+                    return None
+            # Only stamp live arrival if:
+            # 1) we actively observed it transition from unreceived->received (within [-45m, +120m]), OR
+            # 2) on an initial poll, we are within [-45m, +5m] right around the synoptic hour.
             delta_mins = (now_utc - slot_time).total_seconds() / 60.0
-            if -45 <= delta_mins <= 120:
-                entry = {
-                    "station_id": str(station_id),
-                    "date_utc": date_str,
-                    "hour": hour,
-                    "header_timestamp": header_timestamp,
-                    "first_seen_utc": now_utc.isoformat(),
-                    "delta_minutes": round(delta_mins, 1),
-                    "source": "amss_live_seen",
-                }
-                self.timestamps[key] = entry
-                return entry
-        return None
+            if not (-45 <= delta_mins <= 120):
+                return None
+            if not is_live_transition and delta_mins > 5.0:
+                return None
+            entry = {
+                "station_id": str(station_id),
+                "date_utc": date_str,
+                "hour": hour,
+                "header_timestamp": header_timestamp,
+                "first_seen_utc": now_utc.isoformat(),
+                "delta_minutes": round(delta_mins, 1),
+                "verified_live": True,
+                "source": "amss_live_transition" if is_live_transition else "amss_live_seen",
+            }
+            self.timestamps[key] = entry
+            return entry
 
     def get_entry(self, station_id: str, date_str: str, hour: str) -> Optional[Dict[str, Any]]:
         key = f"{station_id}_{date_str}_{hour}"
@@ -461,6 +532,7 @@ class WidgetBackend:
         self._poll_cfg_lock = threading.RLock()
         self._stations_cfg_lock = threading.RLock()
         self._fetch_lock = threading.Lock()
+        self._observed_unreceived_slots: set = set()
 
     def load_ui_settings(self) -> Dict[str, Any]:
         with self._ui_cfg_lock:
@@ -706,21 +778,35 @@ class WidgetBackend:
             total_sanity_flags = 0
             late_alerts = []
 
+            prev_fetch_recent = (
+                self.last_fetch_time is not None
+                and (now_utc - self.last_fetch_time).total_seconds() <= 20 * 60
+            )
+            if not prev_fetch_recent:
+                self._observed_unreceived_slots.clear()
+
             for st_cfg in stations:
                 st_id = st_cfg["id"]
                 st_synops = parsed["synops_by_station"].get(st_id, [])
-                eval_res = SLAEngine.evaluate_station_timeliness(st_cfg, st_synops, now_utc)
 
-                # Format slots for widget display
-                slots_data = []
+                observed_arrivals: Dict[str, Dict[str, Any]] = {}
+                for h in SYNOPTIC_HOURS:
+                    cand_entry = self.sync_mgr.get_entry(st_id, date_str, h)
+                    if cand_entry and self.sync_mgr.is_verified_live_entry(cand_entry):
+                        observed_arrivals[h] = dict(cand_entry)
+                        observed_arrivals[h]["verified_live"] = True
+
+                eval_res = SLAEngine.evaluate_station_timeliness(
+                    st_cfg,
+                    st_synops,
+                    now_utc,
+                    observed_arrivals=observed_arrivals,
+                )
+
+                # Record live transitions / near-hour arrivals and re-evaluate if a late arrival was just observed
+                newly_stamped_late = False
                 for h in SYNOPTIC_HOURS:
                     slot = eval_res["slots"].get(h, {})
-                    slot_status = slot.get("status", "NOT_SCHEDULED")
-                    badge_text = slot.get("badge_text", "-")
-                    is_received = slot.get("received", False)
-
-                    # Record or lookup shared first-seen timestamp using canonical resolve_slot_datetime
-                    ts_entry = self.sync_mgr.get_entry(st_id, date_str, h)
                     slot_dt = resolve_slot_datetime(now_utc, h)
                     live_date_str = slot_dt.strftime("%Y-%m-%d")
                     live_slot = (
@@ -730,14 +816,21 @@ class WidgetBackend:
                     )
                     live_earliest = (live_slot.get("earliest_report") or {}) if live_slot else {}
                     live_obs_day = live_earliest.get("observation_day")
+                    slot_key = (st_id, live_date_str, h)
+
+                    if not live_slot.get("received"):
+                        if source == "AMSS Delhi Live" and slot.get("status") in ("AWAITING", "PENDING_GRACE", "LATE_OVERDUE", "MISSING"):
+                            self._observed_unreceived_slots.add(slot_key)
+                        continue
+
                     if (
-                        live_slot.get("received")
-                        and source == "AMSS Delhi Live"
+                        source == "AMSS Delhi Live"
                         and live_obs_day
                         and str(live_obs_day).isdigit()
                         and str(live_obs_day).zfill(2) == f"{slot_dt.day:02d}"
-                        and not self.sync_mgr.get_entry(st_id, live_date_str, h)
                     ):
+                        was_unreceived = prev_fetch_recent and (slot_key in self._observed_unreceived_slots)
+                        self._observed_unreceived_slots.discard(slot_key)
                         recorded = self.sync_mgr.record_if_live(
                             st_id,
                             live_date_str,
@@ -745,15 +838,35 @@ class WidgetBackend:
                             slot_dt,
                             now_utc,
                             header_timestamp=live_earliest.get("header_timestamp", ""),
+                            is_live_transition=was_unreceived,
                         )
                         if recorded:
                             new_timestamps_recorded = True
-                            if live_date_str == date_str:
-                                ts_entry = recorded
+                            if live_date_str == date_str and recorded.get("verified_live"):
+                                observed_arrivals[h] = dict(recorded)
+                                if (recorded.get("delta_minutes") or 0) > 15.0:
+                                    newly_stamped_late = True
 
+                if newly_stamped_late:
+                    eval_res = SLAEngine.evaluate_station_timeliness(
+                        st_cfg,
+                        st_synops,
+                        now_utc,
+                        observed_arrivals=observed_arrivals,
+                    )
+
+                # Format slots for widget display
+                slots_data = []
+                for h in SYNOPTIC_HOURS:
+                    slot = eval_res["slots"].get(h, {})
+                    slot_status = slot.get("status", "NOT_SCHEDULED")
+                    badge_text = slot.get("badge_text", "-")
+                    is_received = slot.get("received", False)
+
+                    ts_entry = self.sync_mgr.get_entry(st_id, date_str, h)
                     first_seen_time = ""
                     first_seen_delta = None
-                    if ts_entry and ts_entry.get("first_seen_utc"):
+                    if ts_entry and ts_entry.get("first_seen_utc") and self.sync_mgr.is_verified_live_entry(ts_entry):
                         try:
                             fs_dt = datetime.fromisoformat(ts_entry["first_seen_utc"])
                             first_seen_time = fs_dt.strftime("%H:%M:%S UTC")
@@ -4398,7 +4511,7 @@ WIDGET_HTML = """<!DOCTYPE html>
     <div class="setting-group">
       <div class="setting-label-row">
         <span>App Updates (OTA)</span>
-        <span class="setting-val-tag" id="appVersionTag">v1.2.0</span>
+        <span class="setting-val-tag" id="appVersionTag">v1.2.1</span>
       </div>
       <div id="updateStatusText" style="font-size: 0.62rem; color: var(--text-secondary);">
         Check GitHub Releases for the latest Windows build.
