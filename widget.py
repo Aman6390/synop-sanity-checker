@@ -137,7 +137,7 @@ DEFAULT_POLLING_SETTINGS = {
     "early_exit_on_complete": True,  # drop to idle as soon as all stations report
 }
 
-APP_VERSION = "1.2.3"
+APP_VERSION = "1.2.4"
 GITHUB_REPO = "Aman6390/synop-sanity-checker"
 GITHUB_RELEASE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 SHARE_APP_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -2764,6 +2764,7 @@ WIDGET_HTML = """<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="icon" href="data:,">
 <title>IMD SYNOP SLA Widget</title>
 <style>
   :root {
@@ -2788,6 +2789,13 @@ WIDGET_HTML = """<!DOCTYPE html>
     padding: 0;
     user-select: none;
     -webkit-user-select: none;
+  }
+
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible {
+    outline: 1.5px solid rgba(56, 189, 248, 0.80);
+    outline-offset: 1px;
   }
 
   body {
@@ -3027,6 +3035,14 @@ WIDGET_HTML = """<!DOCTYPE html>
     display: flex;
     align-items: center;
     gap: 4px;
+    cursor: default;
+    transition: border-color 0.2s ease, background 0.2s ease, color 0.2s ease;
+  }
+
+  .scan-pill.window-active {
+    background: rgba(56, 189, 248, 0.10);
+    border-color: rgba(56, 189, 248, 0.28);
+    color: #BAE6FD;
   }
 
   .active-poll-spinner {
@@ -3118,6 +3134,24 @@ WIDGET_HTML = """<!DOCTYPE html>
 
   .alert-banner.show {
     display: flex;
+  }
+
+  .btn-alert-ok {
+    background: rgba(255, 255, 255, 0.16);
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    color: #FFFFFF;
+    border-radius: 4px;
+    padding: 1px 6px;
+    font-size: 0.61rem;
+    font-weight: 700;
+    cursor: pointer;
+    transition: background 0.15s ease, transform 0.12s var(--spring-easing);
+  }
+  .btn-alert-ok:hover {
+    background: rgba(255, 255, 255, 0.26);
+  }
+  .btn-alert-ok:active {
+    transform: scale(0.94);
   }
 
   @keyframes alertGlow {
@@ -3248,12 +3282,14 @@ WIDGET_HTML = """<!DOCTYPE html>
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 6px;
     padding: 4px 10px;
     background: rgba(255, 255, 255, 0.02);
     border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-    font-size: 0.58rem;
+    font-size: 0.57rem;
     font-weight: 600;
     color: var(--text-muted);
+    flex-shrink: 0;
   }
 
   .legend-title {
@@ -3261,19 +3297,24 @@ WIDGET_HTML = """<!DOCTYPE html>
     text-transform: uppercase;
     letter-spacing: 0.04em;
     color: #94A3B8;
+    white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .legend-pills {
     display: flex;
     align-items: center;
-    gap: 6px;
+    justify-content: flex-end;
+    gap: 5px;
+    min-width: 0;
+    overflow: hidden;
   }
 
   .legend-item {
     display: flex;
     align-items: center;
     gap: 3px;
-    font-size: 0.56rem;
+    font-size: 0.55rem;
     color: #94A3B8;
     white-space: nowrap;
   }
@@ -3307,20 +3348,42 @@ WIDGET_HTML = """<!DOCTYPE html>
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
     grid-auto-rows: 1fr;
-    gap: 6px;
-    padding: 7px 8px;
+    gap: 5px;
+    padding: 6px 8px;
     overflow: hidden;
+    min-height: 0;
+  }
+
+  .matrix-loading {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    color: var(--text-muted);
+    font-size: 0.74rem;
+    font-weight: 500;
+  }
+
+  .matrix-loading-spinner {
+    width: 13px;
+    height: 13px;
+    border: 1.8px solid rgba(56, 189, 248, 0.25);
+    border-top-color: #38BDF8;
+    border-radius: 50%;
+    animation: spin 0.9s linear infinite;
   }
 
   .station-box {
     display: flex;
     flex-direction: column;
     justify-content: space-between;
-    padding: 6px 8px;
+    padding: 5px 7px;
     border-radius: 9px;
     cursor: pointer;
     position: relative;
     overflow: hidden;
+    min-height: 0;
     transition: transform 0.16s var(--spring-easing), box-shadow 0.16s ease, border-color 0.16s ease, background 0.16s ease;
   }
 
@@ -3436,8 +3499,9 @@ WIDGET_HTML = """<!DOCTYPE html>
   .box-id-wrap {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    gap: 3px;
     min-width: 0;
+    overflow: hidden;
   }
 
   .box-sanity-pill {
@@ -3450,35 +3514,41 @@ WIDGET_HTML = """<!DOCTYPE html>
     border: 1px solid rgba(251, 191, 36, 0.55);
     color: #FDE68A;
     line-height: 1;
+    flex-shrink: 0;
   }
 
   .box-top {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 4px;
+    gap: 3px;
+    min-width: 0;
+    flex-shrink: 0;
   }
 
   .box-id {
     font-family: "SF Mono", Monaco, "Cascadia Code", Consolas, monospace;
-    font-size: 0.64rem;
+    font-size: 0.62rem;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
     color: #94A3B8;
     line-height: 1.15;
+    white-space: nowrap;
   }
 
   .box-status-tag {
-    font-size: 0.59rem;
+    font-size: 0.55rem;
     font-weight: 700;
-    letter-spacing: 0.04em;
+    letter-spacing: 0.03em;
     padding: 1px 4px;
     border-radius: 4px;
     text-transform: uppercase;
     display: inline-flex;
     align-items: center;
-    gap: 3px;
+    gap: 2.5px;
     line-height: 1.15;
+    white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .tag-ok-dot {
@@ -3509,13 +3579,15 @@ WIDGET_HTML = """<!DOCTYPE html>
   .tag-offline { background: rgba(148, 163, 184, 0.18); color: #94A3B8; }
 
   .box-name {
-    font-size: 0.78rem;
+    font-size: 0.77rem;
     font-weight: 600;
     color: #F8FAFC;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    margin: 2px 0;
+    margin: 1px 0;
+    line-height: 1.22;
+    flex-shrink: 0;
     letter-spacing: -0.005em;
   }
 
@@ -3524,6 +3596,7 @@ WIDGET_HTML = """<!DOCTYPE html>
     align-items: center;
     justify-content: space-between;
     gap: 4px;
+    flex-shrink: 0;
   }
 
   .box-dots {
@@ -3636,9 +3709,11 @@ WIDGET_HTML = """<!DOCTYPE html>
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 6px;
     padding: 7px 10px;
     background: rgba(255, 255, 255, 0.02);
     border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    flex-shrink: 0;
   }
 
   .btn-back {
@@ -3669,6 +3744,8 @@ WIDGET_HTML = """<!DOCTYPE html>
     display: flex;
     align-items: center;
     gap: 5px;
+    min-width: 0;
+    overflow: hidden;
   }
 
   .drilldown-title #ddStCode {
@@ -3677,6 +3754,13 @@ WIDGET_HTML = """<!DOCTYPE html>
     font-size: 0.72rem;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+  }
+
+  .drilldown-title #ddStName {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .drilldown-feed {
@@ -3755,6 +3839,8 @@ WIDGET_HTML = """<!DOCTYPE html>
     display: inline-flex;
     align-items: center;
     gap: 3px;
+    white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .badge-on-time { background: rgba(16, 185, 129, 0.16); color: #34D399; border: 1px solid rgba(16, 185, 129, 0.32); }
@@ -3831,6 +3917,19 @@ WIDGET_HTML = """<!DOCTYPE html>
     word-break: normal;
     overflow-wrap: break-word;
     line-height: 1.35;
+    user-select: text;
+    -webkit-user-select: text;
+    cursor: text;
+  }
+
+  .feed-card.card-unreceived .feed-raw-text {
+    color: var(--text-muted);
+    font-style: italic;
+    font-family: inherit;
+    font-size: 0.62rem;
+    user-select: none;
+    -webkit-user-select: none;
+    cursor: default;
   }
 
   /* --------------------------------------------------------------------------
@@ -3840,21 +3939,30 @@ WIDGET_HTML = """<!DOCTYPE html>
     display: none;
     flex-direction: column;
     height: 100%;
-    padding: 10px;
-    overflow-y: auto;
+    padding: 0;
+    overflow: hidden;
+    min-height: 0;
     background: #14161A;
   }
 
-  .settings-view::-webkit-scrollbar { width: 4px; }
-  .settings-view::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.15); border-radius: 4px; }
+  .settings-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 8px 10px 10px 10px;
+  }
+
+  .settings-scroll::-webkit-scrollbar { width: 4px; }
+  .settings-scroll::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.15); border-radius: 4px; }
 
   .settings-top {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    margin-bottom: 8px;
-    padding-bottom: 6px;
+    padding: 8px 10px 7px 10px;
     border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    background: rgba(20, 22, 26, 0.96);
+    flex-shrink: 0;
   }
 
   .settings-heading {
@@ -3974,7 +4082,11 @@ WIDGET_HTML = """<!DOCTYPE html>
     border-radius: 50%;
     background: #F8FAFC;
     box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
-    transition: transform 0.16s ease;
+    transition: transform 0.22s var(--spring-easing), width 0.15s ease;
+  }
+
+  .settings-view input[type="checkbox"]:active::after {
+    width: 14px;
   }
 
   .settings-view input[type="checkbox"]:checked {
@@ -3984,6 +4096,10 @@ WIDGET_HTML = """<!DOCTYPE html>
 
   .settings-view input[type="checkbox"]:checked::after {
     transform: translateX(12px);
+  }
+
+  .settings-view input[type="checkbox"]:checked:active::after {
+    transform: translateX(10px);
   }
 
   .timing-buttons {
@@ -4167,12 +4283,12 @@ WIDGET_HTML = """<!DOCTYPE html>
   }
 
   .btn-capsule-expand {
-    width: 20px;
-    height: 20px;
+    width: 21px;
+    height: 21px;
     border-radius: 50%;
     border: 1px solid transparent;
     background: transparent;
-    color: rgba(255, 255, 255, 0.65);
+    color: rgba(255, 255, 255, 0.68);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -4181,16 +4297,21 @@ WIDGET_HTML = """<!DOCTYPE html>
     transition: transform 0.15s var(--spring-easing), background 0.15s ease, color 0.15s ease;
   }
 
+  .mini-status-bar.has-update .btn-capsule-expand svg {
+    transform: translate(-1px, 1px);
+  }
+
   .mini-status-bar.has-update .btn-capsule-expand::after {
     content: "";
     position: absolute;
-    top: 2px;
-    right: 2px;
+    top: 0px;
+    right: 0px;
     width: 5px;
     height: 5px;
     border-radius: 50%;
     background: #38BDF8;
-    box-shadow: 0 0 5px #38BDF8;
+    border: 1.5px solid #14161A;
+    box-shadow: 0 0 5px rgba(56, 189, 248, 0.85);
   }
 
   .btn-capsule-expand:hover {
@@ -4328,7 +4449,7 @@ WIDGET_HTML = """<!DOCTYPE html>
       <span class="pulse-dot" id="livePulseDot" title="Live Observation Active"></span>
     </div>
     <div class="controls-area">
-      <button class="btn-control alert-on" id="btnSound" title="Toggle Late Synop Audio Alert" onclick="toggleSound()">
+      <button class="btn-control alert-on" id="btnSound" title="Toggle Late Synop Audio Alert" aria-label="Toggle Late Synop Audio Alert" onclick="toggleSound()">
         <svg class="icon-sound-on" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"></path>
           <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"></path>
@@ -4340,13 +4461,13 @@ WIDGET_HTML = """<!DOCTYPE html>
           <line x1="2" y1="2" x2="22" y2="22"></line>
         </svg>
       </button>
-      <button class="btn-control" id="btnSettings" title="Widget Settings (Opacity, Scan, Ordering)" onclick="openSettings()">
+      <button class="btn-control" id="btnSettings" title="Widget Settings (Opacity, Scan, Ordering)" aria-label="Widget Settings" onclick="toggleSettings()">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path>
           <circle cx="12" cy="12" r="3"></circle>
         </svg>
       </button>
-      <button class="btn-control active" id="btnPin" title="Toggle Always on Top" onclick="togglePin()">
+      <button class="btn-control active" id="btnPin" title="Toggle Always on Top" aria-label="Toggle Always on Top" onclick="togglePin()">
         <svg class="icon-pin-on" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <line x1="12" y1="17" x2="12" y2="22"></line>
           <path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"></path>
@@ -4358,7 +4479,7 @@ WIDGET_HTML = """<!DOCTYPE html>
           <path d="M15 9.34V6h1a2 2 0 0 0 0-4H7.89"></path>
         </svg>
       </button>
-      <button class="btn-control" id="btnCompact" title="Minimize to Status Mini-Widget" onclick="toggleCompact()">
+      <button class="btn-control" id="btnCompact" title="Minimize to Status Mini-Widget" aria-label="Minimize to Status Mini-Widget" onclick="toggleCompact()">
         <svg class="icon-collapse" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <polyline points="4 14 10 14 10 20"></polyline>
           <polyline points="20 10 14 10 14 4"></polyline>
@@ -4373,7 +4494,7 @@ WIDGET_HTML = """<!DOCTYPE html>
         </svg>
       </button>
       <span class="controls-divider" aria-hidden="true"></span>
-      <button class="btn-control close" title="Close Widget" onclick="closeWidget()">
+      <button class="btn-control close" title="Close Widget" aria-label="Close Widget" onclick="closeWidget()">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <line x1="18" y1="6" x2="6" y2="18"></line>
           <line x1="6" y1="6" x2="18" y2="18"></line>
@@ -4402,7 +4523,7 @@ WIDGET_HTML = """<!DOCTYPE html>
     </div>
     <div class="capsule-right">
       <span class="capsule-meta" id="capsuleMeta">--</span>
-      <button class="btn-capsule-expand" onclick="event.stopPropagation(); toggleCompact();" title="Expand Full Grid">
+      <button class="btn-capsule-expand" onclick="event.stopPropagation(); toggleCompact();" title="Expand Full Grid" aria-label="Expand Full Grid">
         <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <polyline points="15 3 21 3 21 9"></polyline>
           <polyline points="9 21 3 21 3 15"></polyline>
@@ -4449,7 +4570,7 @@ WIDGET_HTML = """<!DOCTYPE html>
       <span id="alertBannerText">Late Synop Detected</span>
     </span>
     <div style="display: flex; align-items: center; gap: 6px; flex-shrink: 0;">
-      <button onclick="acknowledgeAlert(event)" style="background: rgba(255,255,255,0.16); border: 1px solid rgba(255,255,255,0.28); color: #fff; border-radius: 4px; padding: 1px 6px; font-size: 0.62rem; font-weight: 700; cursor: pointer;" title="Silence alert tone">OK</button>
+      <button class="btn-alert-ok" onclick="acknowledgeAlert(event)" title="Silence alert tone">OK</button>
       <span style="display:inline-flex;align-items:center;gap:2px;">Inspect
         <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
       </span>
@@ -4489,8 +4610,9 @@ WIDGET_HTML = """<!DOCTYPE html>
       </div>
     </div>
     <div class="matrix-body" id="matrixRows">
-      <div style="grid-column: 1 / -1; text-align: center; color: var(--text-muted); padding: 40px; font-size: 0.75rem;">
-        Ingesting bulletins...
+      <div class="matrix-loading">
+        <span class="matrix-loading-spinner" aria-hidden="true"></span>
+        <span>Ingesting bulletins...</span>
       </div>
     </div>
     <div class="widget-footer">
@@ -4502,7 +4624,7 @@ WIDGET_HTML = """<!DOCTYPE html>
         </svg>
         <span>Open Dashboard</span>
       </button>
-      <button class="btn-refresh" id="btnShare" title="Share with Friends" onclick="shareWithFriends()">
+      <button class="btn-refresh" id="btnShare" title="Share with Friends" aria-label="Share with Friends" onclick="shareWithFriends()">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <circle cx="18" cy="5" r="3"></circle>
           <circle cx="6" cy="12" r="3"></circle>
@@ -4511,7 +4633,7 @@ WIDGET_HTML = """<!DOCTYPE html>
           <line x1="15.41" y1="6.51" x2="8.59" y2="10.49"></line>
         </svg>
       </button>
-      <button class="btn-refresh" id="btnRefresh" title="Refresh Now" onclick="triggerRefresh()">
+      <button class="btn-refresh" id="btnRefresh" title="Refresh Now" aria-label="Refresh Now" onclick="triggerRefresh()">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path>
           <path d="M21 3v5h-5"></path>
@@ -4545,7 +4667,7 @@ WIDGET_HTML = """<!DOCTYPE html>
         </svg>
         <span>Copy Latest AAXX</span>
       </button>
-      <button class="btn-refresh" title="Refresh Station" onclick="triggerRefresh()">
+      <button class="btn-refresh" title="Refresh Station" aria-label="Refresh Station" onclick="triggerRefresh()">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path>
           <path d="M21 3v5h-5"></path>
@@ -4572,6 +4694,7 @@ WIDGET_HTML = """<!DOCTYPE html>
       </button>
     </div>
 
+    <div class="settings-scroll" id="settingsScroll">
     <div class="settings-eyebrow">APPEARANCE &amp; ALERTS</div>
 
     <!-- Opacity Level Changer -->
@@ -4624,19 +4747,19 @@ WIDGET_HTML = """<!DOCTYPE html>
         <span class="setting-val-tag" id="timingVal">Dynamic</span>
       </div>
       <div class="timing-buttons" style="margin-bottom: 6px;">
-        <div class="btn-timing active" id="modeDynamicBtn" onclick="setPollingMode('dynamic')">
+        <button type="button" class="btn-timing active" id="modeDynamicBtn" onclick="setPollingMode('dynamic')">
           <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
           </svg>
           <span>Auto Dynamic</span>
-        </div>
-        <div class="btn-timing" id="modeFixedBtn" onclick="setPollingMode('fixed')">
+        </button>
+        <button type="button" class="btn-timing" id="modeFixedBtn" onclick="setPollingMode('fixed')">
           <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="12" r="10"></circle>
             <polyline points="12 6 12 12 16 14"></polyline>
           </svg>
           <span>Fixed</span>
-        </div>
+        </button>
       </div>
 
       <div id="dynamicControls">
@@ -4689,11 +4812,11 @@ WIDGET_HTML = """<!DOCTYPE html>
 
       <div id="fixedControls" style="display: none;">
         <div class="timing-buttons">
-          <div class="btn-timing" onclick="changeFixedTiming(30, '30s')">30s</div>
-          <div class="btn-timing active" onclick="changeFixedTiming(60, '1m')">1m</div>
-          <div class="btn-timing" onclick="changeFixedTiming(120, '2m')">2m</div>
-          <div class="btn-timing" onclick="changeFixedTiming(300, '5m')">5m</div>
-          <div class="btn-timing" onclick="changeFixedTiming(600, '10m')">10m</div>
+          <button type="button" class="btn-timing" onclick="changeFixedTiming(30, '30s')">30s</button>
+          <button type="button" class="btn-timing active" onclick="changeFixedTiming(60, '1m')">1m</button>
+          <button type="button" class="btn-timing" onclick="changeFixedTiming(120, '2m')">2m</button>
+          <button type="button" class="btn-timing" onclick="changeFixedTiming(300, '5m')">5m</button>
+          <button type="button" class="btn-timing" onclick="changeFixedTiming(600, '10m')">10m</button>
         </div>
       </div>
     </div>
@@ -4733,15 +4856,15 @@ WIDGET_HTML = """<!DOCTYPE html>
         <span>Re-structure Station Order</span>
       </div>
       <div class="sort-actions">
-        <div class="btn-sort" onclick="sortStations('attention')">
+        <button type="button" class="btn-sort" onclick="sortStations('attention')">
           <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
             <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"></path>
             <line x1="12" y1="9" x2="12" y2="13"></line>
             <line x1="12" y1="17" x2="12.01" y2="17"></line>
           </svg>
           <span>Attention First</span>
-        </div>
-        <div class="btn-sort" onclick="sortStations('id')">
+        </button>
+        <button type="button" class="btn-sort" onclick="sortStations('id')">
           <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
             <line x1="4" y1="9" x2="20" y2="9"></line>
             <line x1="4" y1="15" x2="20" y2="15"></line>
@@ -4749,15 +4872,15 @@ WIDGET_HTML = """<!DOCTYPE html>
             <line x1="16" y1="3" x2="14" y2="21"></line>
           </svg>
           <span>By ID</span>
-        </div>
-        <div class="btn-sort" onclick="sortStations('name')">
+        </button>
+        <button type="button" class="btn-sort" onclick="sortStations('name')">
           <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
             <polyline points="4 7 4 4 20 4 20 7"></polyline>
             <line x1="9" y1="20" x2="15" y2="20"></line>
             <line x1="12" y1="4" x2="12" y2="20"></line>
           </svg>
           <span>By Name</span>
-        </div>
+        </button>
       </div>
       <div class="reorder-list" id="reorderList"></div>
       <button class="btn-save-order" onclick="saveStationOrder()">
@@ -4774,7 +4897,7 @@ WIDGET_HTML = """<!DOCTYPE html>
     <div class="setting-group">
       <div class="setting-label-row">
         <span>App Updates (OTA)</span>
-        <span class="setting-val-tag" id="appVersionTag">v1.2.3</span>
+        <span class="setting-val-tag" id="appVersionTag">v1.2.4</span>
       </div>
       <div id="updateStatusText" style="font-size: 0.62rem; color: var(--text-secondary);">
         Check GitHub Releases for the latest Windows build.
@@ -4834,6 +4957,7 @@ WIDGET_HTML = """<!DOCTYPE html>
           <span>Open Page</span>
         </button>
       </div>
+    </div>
     </div>
   </div>
 
@@ -5163,11 +5287,14 @@ WIDGET_HTML = """<!DOCTYPE html>
   }
 
   function changeOpacity(val, skipPersist) {
-    const num = parseInt(val, 10) || 88;
+    const num = Math.max(30, Math.min(100, parseInt(val, 10) || 88));
     const alpha = (num / 100).toFixed(2);
     document.documentElement.style.setProperty('--bg-glass-alpha', alpha);
     document.getElementById('opacityVal').innerText = `${num}%`;
-    document.getElementById('opacitySlider').value = String(num);
+    const slider = document.getElementById('opacitySlider');
+    slider.value = String(num);
+    const fillPct = Math.round(((num - 30) / 70) * 100);
+    slider.style.background = `linear-gradient(to right, rgba(56, 189, 248, 0.78) 0%, rgba(56, 189, 248, 0.78) ${fillPct}%, rgba(255, 255, 255, 0.16) ${fillPct}%, rgba(255, 255, 255, 0.16) 100%)`;
     if (window.pywebview && window.pywebview.api && window.pywebview.api.set_opacity) {
       window.pywebview.api.set_opacity(num, !skipPersist);
     }
@@ -5222,6 +5349,10 @@ WIDGET_HTML = """<!DOCTYPE html>
     if (spinner) {
       spinner.classList.toggle('active', Boolean(ws.is_expectation_window));
       spinner.title = ws.status_text || 'Dynamic Polling Status';
+    }
+    const scanPill = spinner ? spinner.closest('.scan-pill') : null;
+    if (scanPill) {
+      scanPill.classList.toggle('window-active', Boolean(ws.is_expectation_window) && !isOfflineMode);
     }
 
     // Hydrate Sync Info
@@ -5561,19 +5692,16 @@ WIDGET_HTML = """<!DOCTYPE html>
       if (isOffline && data.stations.every(s => s.offline)) {
         legendEl.innerHTML = `<span class="legend-item" style="color:#94A3B8;">${ICON_WIFI_OFF_11}<span>Offline · Waiting for Network</span></span>`;
       } else {
-        const secondSlot = pendingStations > 0
-          ? `<span class="legend-item"><span class="legend-dot dot-wait"></span>${pendingStations} Wait</span>`
-          : (sanityStations > 0
-            ? `<span class="legend-item"><span class="legend-dot dot-sanity"></span>${sanityStations} Typo</span>`
-            : `<span class="legend-item"><span class="legend-dot dot-early"></span>${earlyStations} Early</span>`);
-        legendEl.innerHTML = `
-          <span class="legend-item"><span class="legend-dot dot-ok"></span>${okStations} OK</span>
-          ${secondSlot}
-          ${pendingStations > 0 && sanityStations > 0 ? `<span class="legend-item"><span class="legend-dot dot-sanity"></span>${sanityStations} Typo</span>` : ''}
-          ${pendingStations > 0 && earlyStations > 0 && sanityStations === 0 ? `<span class="legend-item"><span class="legend-dot dot-early"></span>${earlyStations} Early</span>` : ''}
-          <span class="legend-item"><span class="legend-dot dot-late"></span>${lateStations} Late</span>
-          <span class="legend-item"><span class="legend-dot dot-missing"></span>${missingStations} Miss</span>
-        `;
+        const hasIssueTags = pendingStations > 0 || sanityStations > 0 || earlyStations > 0 || lateStations > 0 || missingStations > 0;
+        const legendParts = [
+          `<span class="legend-item"><span class="legend-dot dot-ok"></span>${okStations} OK</span>`,
+        ];
+        if (pendingStations > 0) legendParts.push(`<span class="legend-item"><span class="legend-dot dot-wait"></span>${pendingStations} Wait</span>`);
+        if (sanityStations > 0) legendParts.push(`<span class="legend-item"><span class="legend-dot dot-sanity"></span>${sanityStations} Typo</span>`);
+        if (earlyStations > 0 || !hasIssueTags) legendParts.push(`<span class="legend-item"><span class="legend-dot dot-early"></span>${earlyStations} Early</span>`);
+        if (lateStations > 0 || !hasIssueTags) legendParts.push(`<span class="legend-item"><span class="legend-dot dot-late"></span>${lateStations} Late</span>`);
+        if (missingStations > 0 || !hasIssueTags) legendParts.push(`<span class="legend-item"><span class="legend-dot dot-missing"></span>${missingStations} Miss</span>`);
+        legendEl.innerHTML = legendParts.join('');
       }
     }
 
@@ -5755,7 +5883,10 @@ WIDGET_HTML = """<!DOCTYPE html>
       else if (slot.status === 'LATE' || slot.status === 'VERY_LATE' || slot.status === 'LATE_OVERDUE') { badgeClass = 'badge-late'; cardClass = 'card-late'; }
       else if (slot.status === 'MISSING') { badgeClass = 'badge-missing'; cardClass = 'card-missing'; }
 
-      const transLabel = slot.duplicate_badge || (slot.transmission_count > 1 ? `Collective Echo (${slot.transmission_count})` : 'Single Transmission');
+      const transLabel = slot.received
+        ? (slot.duplicate_badge || (slot.transmission_count > 1 ? `Collective Echo (${slot.transmission_count})` : 'Single Transmission'))
+        : (slot.status === 'PENDING_GRACE' ? 'Grace Window' : (slot.status === 'MISSING' ? 'Missed SLA' : (slot.status === 'LATE_OVERDUE' ? 'SLA Overdue' : 'Scheduled')));
+      const transColor = slot.received ? 'var(--accent-sky)' : 'var(--text-muted)';
       const rawSynop = slot.raw_synop || (slot.received ? 'SYNOP received but text unavailable.' : 'Pending observation window.');
       let timingInfo = 'Awaiting schedule';
       if (slot.received) {
@@ -5792,8 +5923,9 @@ WIDGET_HTML = """<!DOCTYPE html>
           </div>
         `;
       } else {
+        const unreceivedCls = slot.received ? '' : ' card-unreceived';
         feedHtml += `
-          <div class="feed-card ${cardClass}">
+          <div class="feed-card ${cardClass}${unreceivedCls}">
             <div class="feed-card-top">
               <div class="feed-obs-time">
                 <span class="feed-hour-chip">${escHtml(slot.label)}</span>
@@ -5803,7 +5935,7 @@ WIDGET_HTML = """<!DOCTYPE html>
             </div>
             <div class="feed-meta-row">
               <span>${escHtml(timingInfo)}</span>
-              <span style="color: var(--accent-sky); font-weight: 600;">${escHtml(transLabel)}</span>
+              <span style="color: ${transColor}; font-weight: 600;">${escHtml(transLabel)}</span>
             </div>
             <div class="feed-raw-text">${escHtml(rawSynop)}</div>
           </div>
@@ -5857,16 +5989,30 @@ WIDGET_HTML = """<!DOCTYPE html>
   // --------------------------------------------------------------------------
   // Settings Overlay & Station Re-ordering
   // --------------------------------------------------------------------------
+  function toggleSettings() {
+    if (isSettingsOpen) {
+      closeSettings();
+    } else {
+      openSettings();
+    }
+  }
+
   function openSettings() {
     isSettingsOpen = true;
+    const btn = document.getElementById('btnSettings');
+    if (btn) btn.classList.add('active');
     document.getElementById('viewMatrix').style.display = 'none';
     document.getElementById('viewDrilldown').style.display = 'none';
     document.getElementById('viewSettings').style.display = 'flex';
+    const scrollEl = document.getElementById('settingsScroll');
+    if (scrollEl) scrollEl.scrollTop = 0;
     renderReorderList();
   }
 
   function closeSettings() {
     isSettingsOpen = false;
+    const btn = document.getElementById('btnSettings');
+    if (btn) btn.classList.remove('active');
     document.getElementById('viewSettings').style.display = 'none';
     if (activeDrilldownId) {
       document.getElementById('viewDrilldown').style.display = 'flex';
@@ -6344,6 +6490,16 @@ WIDGET_HTML = """<!DOCTYPE html>
     const btn = e.target.closest('.btn-shift[data-idx][data-dir]');
     if (btn && !btn.disabled) {
       moveStation(parseInt(btn.dataset.idx, 10), parseInt(btn.dataset.dir, 10));
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      if (isSettingsOpen) {
+        closeSettings();
+      } else if (activeDrilldownId) {
+        closeDrilldown();
+      }
     }
   });
 
