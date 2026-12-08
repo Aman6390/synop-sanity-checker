@@ -311,3 +311,74 @@ def test_sound_mute_persists_across_restart_and_ota_update_manager(tmp_path, mon
         assert not (popen_kwargs["creationflags"] & getattr(widget.subprocess, "DETACHED_PROCESS", 0x00000008))
         assert popen_kwargs["stdin"] == widget.subprocess.DEVNULL
 
+
+def test_compact_capsule_stays_in_taskbar_and_above_tray(monkeypatch):
+    if os.name != "nt":
+        return
+
+    # Ensure WS_EX_APPWINDOW is set and WS_EX_TOOLWINDOW is stripped
+    with patch.object(widget, "_GetWindowLongPtrW", return_value=widget.WS_EX_TOOLWINDOW | widget.WS_EX_LAYERED):
+        with patch.object(widget, "_SetWindowLongPtrW") as mock_set_long:
+            widget.ensure_taskbar_appwindow_style(999)
+            expected_style = (widget.WS_EX_LAYERED | widget.WS_EX_APPWINDOW) & ~widget.WS_EX_TOOLWINDOW
+            assert mock_set_long.called
+            assert mock_set_long.call_args[0][1] == widget.GWL_EXSTYLE
+            assert mock_set_long.call_args[0][2] == expected_style
+
+    # Detect Shell_TrayWnd above our hwnd in z-order
+    chain = {100: 200, 200: 300, 300: 0}
+    classes = {200: "Chrome_WidgetWin_1", 300: "Shell_TrayWnd"}
+
+    def _fake_get_window(hwnd, cmd):
+        val = hwnd.value if hasattr(hwnd, "value") else int(hwnd)
+        return chain.get(val, 0) if cmd == widget.GW_HWNDPREV else 0
+
+    def _fake_get_class(hwnd, buf, _max_len):
+        val = hwnd.value if hasattr(hwnd, "value") else int(hwnd)
+        name = classes.get(val, "")
+        buf.value = name
+        return len(name)
+
+    with patch.object(widget, "_GetWindow", side_effect=_fake_get_window):
+        with patch.object(widget, "_GetClassNameW", side_effect=_fake_get_class):
+            assert widget.is_taskbar_above_hwnd(100) is True
+            classes[300] = "Notepad"
+            assert widget.is_taskbar_above_hwnd(100) is False
+
+    # ensure_capsule_above_taskbar: restores Win+D minimized capsule and raises HWND_TOPMOST without focus
+    monkeypatch.setattr(widget, "_is_compact_mode", True)
+    widget._window_closing.clear()
+    with patch.object(widget, "get_widget_hwnd", return_value=100):
+        with patch.object(widget, "is_fullscreen_app_on_monitor", return_value=False):
+            with patch.object(widget, "ensure_taskbar_appwindow_style"):
+                with patch.object(widget, "_IsIconic", return_value=1):
+                    with patch.object(widget, "_ShowWindow") as mock_show:
+                        with patch.object(widget, "apply_capsule_region") as mock_rgn:
+                            with patch.object(widget, "_GetWindowLongPtrW", return_value=widget.WS_EX_TOPMOST):
+                                with patch.object(widget, "_SetWindowPos") as mock_swp:
+                                    raised = widget.ensure_capsule_above_taskbar(force=False)
+                                    assert raised is True
+                                    mock_show.assert_called_once()
+                                    assert mock_show.call_args[0][1] == widget.SW_SHOWNOACTIVATE
+                                    mock_rgn.assert_called_once_with(True)
+                                    mock_swp.assert_called_once()
+                                    swp_args = mock_swp.call_args[0]
+                                    assert swp_args[1] == widget.HWND_TOPMOST
+                                    assert swp_args[6] & widget.SWP_NOACTIVATE
+                                    assert swp_args[6] & widget.SWP_SHOWWINDOW
+
+    # Skips raising over a fullscreen app on the same monitor
+    with patch.object(widget, "get_widget_hwnd", return_value=100):
+        with patch.object(widget, "is_fullscreen_app_on_monitor", return_value=True):
+            with patch.object(widget, "_SetWindowPos") as mock_swp:
+                assert widget.ensure_capsule_above_taskbar(force=True) is False
+                mock_swp.assert_not_called()
+
+    # Never restores while window is closing
+    widget._window_closing.set()
+    with patch.object(widget, "_SetWindowPos") as mock_swp:
+        assert widget.ensure_capsule_above_taskbar(force=True) is False
+        mock_swp.assert_not_called()
+    widget._window_closing.clear()
+
+

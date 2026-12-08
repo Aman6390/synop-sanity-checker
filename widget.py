@@ -137,7 +137,7 @@ DEFAULT_POLLING_SETTINGS = {
     "early_exit_on_complete": True,  # drop to idle as soon as all stations report
 }
 
-APP_VERSION = "1.2.2"
+APP_VERSION = "1.2.3"
 GITHUB_REPO = "Aman6390/synop-sanity-checker"
 GITHUB_RELEASE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 SHARE_APP_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -1630,6 +1630,8 @@ class UpdateManager:
 
             def _exit_for_update():
                 global _widget_window, _instance_mutex
+                _window_closing.set()
+                _stop_taskbar_watchdog()
                 threading.Timer(1.5, _force_exit).start()
                 try:
                     if _instance_mutex and _CloseHandle is not None:
@@ -1672,7 +1674,9 @@ SWP_ASYNCWINDOWPOS = 0x4000
 HWND_TOP = 0
 HWND_TOPMOST = -1
 HWND_NOTOPMOST = -2
+SW_SHOWNOACTIVATE = 4
 SW_RESTORE = 9
+GW_HWNDPREV = 3
 ERROR_ALREADY_EXISTS = 183
 WM_CLOSE = 0x0010
 WM_CANCELMODE = 0x001F
@@ -1681,6 +1685,9 @@ WM_LBUTTONUP = 0x0202
 HTCAPTION = 2
 VK_LBUTTON = 0x01
 GWL_EXSTYLE = -20
+WS_EX_TOPMOST = 0x00000008
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_APPWINDOW = 0x00040000
 WS_EX_LAYERED = 0x00080000
 LWA_ALPHA = 0x00000002
 DWMWA_WINDOW_CORNER_PREFERENCE = 33
@@ -1689,6 +1696,16 @@ DWMWCP_ROUND = 2
 DARK_BORDER_BGR = 0x001A1614  # #14161A in COLORREF BGR
 MONITOR_DEFAULTTONEAREST = 2
 MDT_EFFECTIVE_DPI = 0
+TASKBAR_WINDOW_CLASSES = ("Shell_TrayWnd", "Shell_SecondaryTrayWnd")
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
 
 if os.name == "nt":
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -1746,6 +1763,34 @@ if os.name == "nt":
     _MonitorFromPoint = _user32.MonitorFromPoint
     _MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
     _MonitorFromPoint.restype = wintypes.HMONITOR
+
+    _MonitorFromWindow = _user32.MonitorFromWindow
+    _MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+    _MonitorFromWindow.restype = wintypes.HMONITOR
+
+    _GetMonitorInfoW = _user32.GetMonitorInfoW
+    _GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
+    _GetMonitorInfoW.restype = wintypes.BOOL
+
+    _GetWindow = _user32.GetWindow
+    _GetWindow.argtypes = [wintypes.HWND, ctypes.c_uint]
+    _GetWindow.restype = wintypes.HWND
+
+    _GetClassNameW = _user32.GetClassNameW
+    _GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    _GetClassNameW.restype = ctypes.c_int
+
+    _GetForegroundWindow = _user32.GetForegroundWindow
+    _GetForegroundWindow.argtypes = []
+    _GetForegroundWindow.restype = wintypes.HWND
+
+    _IsIconic = _user32.IsIconic
+    _IsIconic.argtypes = [wintypes.HWND]
+    _IsIconic.restype = wintypes.BOOL
+
+    _IsWindowVisible = _user32.IsWindowVisible
+    _IsWindowVisible.argtypes = [wintypes.HWND]
+    _IsWindowVisible.restype = wintypes.BOOL
 
     _ReleaseCapture = _user32.ReleaseCapture
     _ReleaseCapture.argtypes = []
@@ -1821,7 +1866,8 @@ else:
     _kernel32 = _user32 = _gdi32 = _dwmapi = _shcore = None
     _CreateMutexW = _CloseHandle = _FindWindowW = _ShowWindow = _SetForegroundWindow = None
     _GetWindowLongPtrW = _SetWindowLongPtrW = _SetLayeredWindowAttributes = None
-    _GetDpiForWindow = _GetWindowRect = _MonitorFromPoint = _ReleaseCapture = None
+    _GetDpiForWindow = _GetWindowRect = _MonitorFromPoint = _MonitorFromWindow = _GetMonitorInfoW = _ReleaseCapture = None
+    _GetWindow = _GetClassNameW = _GetForegroundWindow = _IsIconic = _IsWindowVisible = None
     _GetAsyncKeyState = _GetCursorPos = _GetFocus = _WindowFromPoint = None
     _SetWindowPos = _SendMessageW = _PostMessageW = _CreateRoundRectRgn = _DeleteObject = _SetWindowRgn = None
     _DwmSetWindowAttribute = _GetDpiForMonitor = None
@@ -1831,6 +1877,9 @@ _suppress_pos_save_until: float = 0.0
 _instance_mutex: Optional[int] = None
 _mode_lock = threading.RLock()
 _mode_transition_seq: int = 0
+_is_compact_mode: bool = False
+_window_closing = threading.Event()
+_taskbar_watchdog_timer: Any = None
 
 
 STARTUP_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -1941,12 +1990,14 @@ def apply_window_chrome() -> None:
                 def _style_form():
                     try:
                         inst.BackColor = Color.FromArgb(20, 22, 26)
+                        inst.ShowInTaskbar = True
                     except Exception:
                         pass
                 inst.BeginInvoke(Action(_style_form))
         except Exception:
             pass
     hwnd = get_widget_hwnd()
+    ensure_taskbar_appwindow_style(hwnd)
     if hwnd and _DwmSetWindowAttribute is not None:
         try:
             corner_pref = ctypes.c_int(DWMWCP_ROUND)
@@ -2142,9 +2193,179 @@ def apply_window_geometry(
     return False
 
 
+def ensure_taskbar_appwindow_style(hwnd: int) -> None:
+    """Ensures the window keeps WS_EX_APPWINDOW (and never WS_EX_TOOLWINDOW) so it stays in the taskbar."""
+    if os.name != "nt" or not hwnd or _GetWindowLongPtrW is None or _SetWindowLongPtrW is None:
+        return
+    try:
+        ex_style = int(_GetWindowLongPtrW(wintypes.HWND(hwnd), GWL_EXSTYLE))
+        desired = (ex_style | WS_EX_APPWINDOW) & ~WS_EX_TOOLWINDOW
+        if desired != ex_style:
+            _SetWindowLongPtrW(wintypes.HWND(hwnd), GWL_EXSTYLE, desired)
+    except Exception as e:
+        logger.debug(f"ensure_taskbar_appwindow_style skipped: {e}")
+
+
+def is_fullscreen_app_on_monitor(hwnd: int) -> bool:
+    """Returns True when an unrelated foreground app fills the monitor containing hwnd."""
+    if (
+        os.name != "nt"
+        or not hwnd
+        or _GetForegroundWindow is None
+        or _GetWindowRect is None
+        or _MonitorFromWindow is None
+        or _GetMonitorInfoW is None
+    ):
+        return False
+    try:
+        fg = int(_GetForegroundWindow() or 0)
+        if not fg or fg == hwnd:
+            return False
+        if _GetClassNameW is not None:
+            cls_buf = ctypes.create_unicode_buffer(64)
+            if _GetClassNameW(wintypes.HWND(fg), cls_buf, 64) > 0:
+                if cls_buf.value in (
+                    "Progman",
+                    "WorkerW",
+                    "Shell_TrayWnd",
+                    "Shell_SecondaryTrayWnd",
+                    "TaskListThumbnailWnd",
+                    "NotifyIconOverflowWindow",
+                ):
+                    return False
+        fg_rect = wintypes.RECT()
+        if not _GetWindowRect(wintypes.HWND(fg), ctypes.byref(fg_rect)):
+            return False
+        hmon_widget = _MonitorFromWindow(wintypes.HWND(hwnd), MONITOR_DEFAULTTONEAREST)
+        hmon_fg = _MonitorFromWindow(wintypes.HWND(fg), MONITOR_DEFAULTTONEAREST)
+        if not hmon_widget or not hmon_fg or hmon_widget != hmon_fg:
+            return False
+        mi = MONITORINFO()
+        mi.cbSize = ctypes.sizeof(MONITORINFO)
+        if not _GetMonitorInfoW(hmon_widget, ctypes.byref(mi)):
+            return False
+        mr = mi.rcMonitor
+        return (
+            fg_rect.left <= mr.left
+            and fg_rect.top <= mr.top
+            and fg_rect.right >= mr.right
+            and fg_rect.bottom >= mr.bottom
+        )
+    except Exception:
+        return False
+
+
+def is_taskbar_above_hwnd(hwnd: int) -> bool:
+    """Returns True if Windows Shell taskbar window(s) sit higher in z-order than hwnd."""
+    if os.name != "nt" or not hwnd or _GetWindow is None or _GetClassNameW is None:
+        return False
+    try:
+        cur = _GetWindow(wintypes.HWND(hwnd), GW_HWNDPREV)
+        buf = ctypes.create_unicode_buffer(64)
+        steps = 0
+        while cur and steps < 128:
+            if _GetClassNameW(cur, buf, 64) > 0 and buf.value in TASKBAR_WINDOW_CLASSES:
+                return True
+            cur = _GetWindow(cur, GW_HWNDPREV)
+            steps += 1
+    except Exception:
+        pass
+    return False
+
+
+def ensure_capsule_above_taskbar(force: bool = False) -> bool:
+    """Keeps the minimized capsule visible above the Windows taskbar without stealing focus."""
+    if os.name != "nt" or not _is_compact_mode or _window_closing.is_set():
+        return False
+    hwnd = get_widget_hwnd()
+    if not hwnd or _SetWindowPos is None:
+        return False
+    if is_fullscreen_app_on_monitor(hwnd):
+        return False
+
+    ensure_taskbar_appwindow_style(hwnd)
+
+    needs_restore = False
+    if _IsIconic is not None and _IsIconic(wintypes.HWND(hwnd)):
+        needs_restore = True
+    elif _IsWindowVisible is not None and not _IsWindowVisible(wintypes.HWND(hwnd)):
+        needs_restore = True
+
+    if needs_restore and _ShowWindow is not None:
+        _ShowWindow(wintypes.HWND(hwnd), SW_SHOWNOACTIVATE)
+        apply_capsule_region(True)
+
+    lost_topmost = False
+    if _GetWindowLongPtrW is not None:
+        ex_style = int(_GetWindowLongPtrW(wintypes.HWND(hwnd), GWL_EXSTYLE))
+        if not (ex_style & WS_EX_TOPMOST):
+            lost_topmost = True
+
+    if force or needs_restore or lost_topmost or is_taskbar_above_hwnd(hwnd):
+        _SetWindowPos(
+            wintypes.HWND(hwnd),
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+        return True
+    return False
+
+
+def _stop_taskbar_watchdog() -> None:
+    """Stops the WinForms taskbar z-order watchdog timer during shutdown."""
+    global _taskbar_watchdog_timer
+    timer = _taskbar_watchdog_timer
+    _taskbar_watchdog_timer = None
+    if timer is not None:
+        try:
+            timer.Stop()
+            timer.Dispose()
+        except Exception:
+            pass
+
+
+def _start_taskbar_watchdog() -> None:
+    """Starts a lightweight UI-thread timer that keeps compact capsule above the taskbar."""
+    global _taskbar_watchdog_timer
+    if os.name != "nt" or not _widget_window or _window_closing.is_set():
+        return
+    try:
+        import webview.platforms.winforms as wf
+        from System import Action, EventHandler
+        import System.Windows.Forms as WinForms
+        inst = wf.BrowserView.instances.get(_widget_window.uid)
+        if not inst:
+            return
+
+        def _init_timer():
+            global _taskbar_watchdog_timer
+            try:
+                if _taskbar_watchdog_timer is not None or _window_closing.is_set():
+                    return
+                timer = WinForms.Timer()
+                timer.Interval = 200
+
+                def _on_tick(_sender, _args):
+                    ensure_capsule_above_taskbar(force=False)
+
+                timer.Tick += EventHandler(_on_tick)
+                timer.Start()
+                _taskbar_watchdog_timer = timer
+            except Exception as ex:
+                logger.debug(f"Taskbar watchdog init skipped: {ex}")
+
+        inst.BeginInvoke(Action(_init_timer))
+    except Exception as ex:
+        logger.debug(f"Taskbar watchdog setup skipped: {ex}")
+
+
 def apply_topmost_state(topmost: bool, ensure_visible: bool = False) -> None:
     """Applies always-on-top z-order (and optionally un-minimizes/shows) on the floating window."""
-    if os.name != "nt":
+    if os.name != "nt" or _window_closing.is_set():
         return
     if _widget_window:
         try:
@@ -2155,32 +2376,45 @@ def apply_topmost_state(topmost: bool, ensure_visible: bool = False) -> None:
             if inst:
                 def _apply_topmost():
                     try:
+                        hwnd_form = int(inst.Handle.ToInt64())
+                        inst.ShowInTaskbar = True
+                        ensure_taskbar_appwindow_style(hwnd_form)
                         if ensure_visible:
                             if inst.WindowState == WinForms.FormWindowState.Minimized:
-                                inst.WindowState = WinForms.FormWindowState.Normal
+                                if _ShowWindow is not None and hwnd_form:
+                                    _ShowWindow(wintypes.HWND(hwnd_form), SW_SHOWNOACTIVATE)
+                                else:
+                                    inst.WindowState = WinForms.FormWindowState.Normal
                             if not inst.Visible:
-                                inst.Show()
+                                if _ShowWindow is not None and hwnd_form:
+                                    _ShowWindow(wintypes.HWND(hwnd_form), SW_SHOWNOACTIVATE)
+                                else:
+                                    inst.Show()
                         inst.TopMost = bool(topmost)
                         if topmost:
                             inst.BringToFront()
+                        if _SetWindowPos is not None and hwnd_form:
+                            target = HWND_TOPMOST if topmost else HWND_NOTOPMOST
+                            flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+                            if ensure_visible:
+                                flags |= SWP_SHOWWINDOW
+                            _SetWindowPos(wintypes.HWND(hwnd_form), target, 0, 0, 0, 0, flags)
                     except Exception as ex:
                         logger.debug(f"WinForms TopMost update skipped: {ex}")
                 inst.BeginInvoke(Action(_apply_topmost))
+                return
         except Exception as e:
             logger.warning(f"WinForms BeginInvoke TopMost error: {e}")
 
     hwnd = get_widget_hwnd()
-    if hwnd:
+    if hwnd and _SetWindowPos is not None:
         try:
+            ensure_taskbar_appwindow_style(hwnd)
             target = HWND_TOPMOST if topmost else HWND_NOTOPMOST
             flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
             if ensure_visible:
                 flags |= SWP_SHOWWINDOW
-            threading.Thread(
-                target=_SetWindowPos,
-                args=(wintypes.HWND(hwnd), target, 0, 0, 0, 0, flags),
-                daemon=True,
-            ).start()
+            _SetWindowPos(wintypes.HWND(hwnd), target, 0, 0, 0, 0, flags)
         except Exception as e:
             logger.warning(f"Win32 SetWindowPos error: {e}")
 
@@ -2335,6 +2569,7 @@ class WidgetAPI:
                                     _PostMessageW(wintypes.HWND(child_hwnd), WM_LBUTTONUP, 0, -1)
                                 except Exception:
                                     pass
+                            ensure_capsule_above_taskbar(force=True)
                             threading.Thread(target=_notify_drag_end, daemon=True).start()
                     inst.BeginInvoke(Action(_do_drag))
                     return
@@ -2396,7 +2631,7 @@ class WidgetAPI:
 
     def toggle_compact(self) -> bool:
         """Toggles between full 3x4 station box grid and floating pill/capsule mini-widget, preserving each mode's position."""
-        global _suppress_pos_save_until, _mode_transition_seq
+        global _suppress_pos_save_until, _mode_transition_seq, _is_compact_mode
         with _mode_lock:
             _mode_transition_seq += 1
             _suppress_pos_save_until = time.monotonic() + 0.60
@@ -2407,6 +2642,7 @@ class WidgetAPI:
                 backend_instance.save_ui_settings({xk_old: cur_pos[0], yk_old: cur_pos[1]})
 
             self.is_compact = not was_compact
+            _is_compact_mode = self.is_compact
             ui = backend_instance.save_ui_settings({"is_compact": self.is_compact})
             target_w = self.compact_width if self.is_compact else self.width
             target_h = self.compact_height if self.is_compact else self.full_height
@@ -2418,6 +2654,8 @@ class WidgetAPI:
 
             apply_window_geometry(target_w, target_h, self.is_compact, target_x=target_x, target_y=target_y)
             apply_topmost_state(bool(self.is_compact or self.is_pinned), ensure_visible=True)
+            if self.is_compact:
+                ensure_capsule_above_taskbar(force=True)
             return self.is_compact
 
     def open_dashboard(self) -> str:
@@ -2512,6 +2750,8 @@ class WidgetAPI:
 
     def close(self) -> None:
         global _widget_window
+        _window_closing.set()
+        _stop_taskbar_watchdog()
         if _widget_window:
             threading.Timer(0.1, _widget_window.destroy).start()
 
@@ -4534,7 +4774,7 @@ WIDGET_HTML = """<!DOCTYPE html>
     <div class="setting-group">
       <div class="setting-label-row">
         <span>App Updates (OTA)</span>
-        <span class="setting-val-tag" id="appVersionTag">v1.2.2</span>
+        <span class="setting-val-tag" id="appVersionTag">v1.2.3</span>
       </div>
       <div id="updateStatusText" style="font-size: 0.62rem; color: var(--text-secondary);">
         Check GitHub Releases for the latest Windows build.
@@ -6128,12 +6368,14 @@ WIDGET_HTML = """<!DOCTYPE html>
 
 
 def main():
-    global _widget_window
+    global _widget_window, _is_compact_mode
     ui = backend_instance.load_ui_settings()
     if focus_existing_instance(ui):
         return
 
+    _window_closing.clear()
     api = WidgetAPI()
+    _is_compact_mode = bool(api.is_compact)
 
     widget_w = api.compact_width if api.is_compact else api.width
     widget_h = api.compact_height if api.is_compact else api.full_height
@@ -6189,8 +6431,13 @@ def main():
         except Exception:
             pass
 
+    def _on_closed(*_args):
+        _window_closing.set()
+        _stop_taskbar_watchdog()
+
     _widget_window.events.moved += _save_pos
     _widget_window.events.closing += _save_pos
+    _widget_window.events.closed += _on_closed
 
     _init_state_once = threading.Event()
 
@@ -6207,6 +6454,9 @@ def main():
         apply_window_chrome()
         apply_window_geometry(target_w, target_h, api.is_compact, target_x=pos_x, target_y=pos_y)
         apply_topmost_state(bool(api.is_compact or api.is_pinned), ensure_visible=True)
+        if api.is_compact:
+            ensure_capsule_above_taskbar(force=True)
+        _start_taskbar_watchdog()
         api.set_opacity(ui.get("opacity", 88), persist=False)
 
     webview.start(
