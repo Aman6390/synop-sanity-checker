@@ -137,7 +137,7 @@ DEFAULT_POLLING_SETTINGS = {
     "early_exit_on_complete": True,  # drop to idle as soon as all stations report
 }
 
-APP_VERSION = "1.2.7"
+APP_VERSION = "1.2.8"
 GITHUB_REPO = "Aman6390/synop-sanity-checker"
 GITHUB_RELEASE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 SHARE_APP_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -146,8 +146,11 @@ SHARE_APP_TEXT = (
     f"{SHARE_APP_URL}"
 )
 
+VALID_THEMES = ("dark", "light", "glass")
+
 DEFAULT_UI_SETTINGS = {
     "opacity": 88,
+    "theme": "dark",
     "sound_enabled": True,
     "notify_new_synop": True,
     "auto_check_updates": True,
@@ -1738,6 +1741,8 @@ DWMWA_WINDOW_CORNER_PREFERENCE = 33
 DWMWA_BORDER_COLOR = 34
 DWMWCP_ROUND = 2
 DARK_BORDER_BGR = 0x001A1614  # #14161A in COLORREF BGR
+LIGHT_BORDER_BGR = 0x00E8E2DC  # #DCE2E8 in COLORREF BGR
+GLASS_BORDER_BGR = 0x004A3424  # #24344A in COLORREF BGR
 MONITOR_DEFAULTTONEAREST = 2
 MDT_EFFECTIVE_DPI = 0
 TASKBAR_WINDOW_CLASSES = ("Shell_TrayWnd", "Shell_SecondaryTrayWnd")
@@ -2020,10 +2025,28 @@ def get_widget_hwnd() -> int:
     return 0
 
 
-def apply_window_chrome() -> None:
-    """Removes white DWM/WinForms frame border and applies rounded dark chrome + layered opacity."""
+def apply_window_chrome(theme: Optional[str] = None) -> None:
+    """Removes white DWM/WinForms frame border and applies rounded theme-matched chrome."""
     if os.name != "nt":
         return
+    if theme is None:
+        try:
+            theme = str(backend_instance.load_ui_settings().get("theme", "dark")).lower()
+        except Exception:
+            theme = "dark"
+    if theme not in VALID_THEMES:
+        theme = "dark"
+
+    if theme == "light":
+        rgb = (244, 246, 250)
+        border_bgr = LIGHT_BORDER_BGR
+    elif theme == "glass":
+        rgb = (18, 26, 44)
+        border_bgr = GLASS_BORDER_BGR
+    else:
+        rgb = (20, 22, 26)
+        border_bgr = DARK_BORDER_BGR
+
     if _widget_window:
         try:
             import webview.platforms.winforms as wf
@@ -2033,7 +2056,7 @@ def apply_window_chrome() -> None:
             if inst:
                 def _style_form():
                     try:
-                        inst.BackColor = Color.FromArgb(20, 22, 26)
+                        inst.BackColor = Color.FromArgb(*rgb)
                         inst.ShowInTaskbar = True
                     except Exception:
                         pass
@@ -2051,7 +2074,7 @@ def apply_window_chrome() -> None:
                 ctypes.byref(corner_pref),
                 ctypes.sizeof(corner_pref),
             )
-            border_col = wintypes.DWORD(DARK_BORDER_BGR)
+            border_col = wintypes.DWORD(border_bgr)
             _DwmSetWindowAttribute(
                 wintypes.HWND(hwnd),
                 wintypes.DWORD(DWMWA_BORDER_COLOR),
@@ -2652,6 +2675,15 @@ class WidgetAPI:
                 _SetLayeredWindowAttributes(wintypes.HWND(hwnd), 0, alpha, LWA_ALPHA)
         except Exception as e:
             logger.debug(f"set_opacity skipped: {e}")
+
+    def set_theme(self, theme: str) -> str:
+        """Validates, applies, and persists widget visual theme ('dark', 'light', or 'glass')."""
+        val = str(theme or "dark").strip().lower()
+        if val not in VALID_THEMES:
+            val = "dark"
+        backend_instance.save_ui_settings({"theme": val})
+        apply_window_chrome(val)
+        return val
 
     def set_sound_enabled(self, enabled: bool) -> bool:
         """Persists late synop audio mute/unmute state to disk."""
@@ -4476,6 +4508,486 @@ WIDGET_HTML = """<!DOCTYPE html>
   body.compact-mode .widget-toast {
     display: none !important;
   }
+
+  /* Theme Segmented Selector */
+  .theme-segmented {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 4px;
+    padding: 3px;
+    border-radius: 8px;
+    background: rgba(0, 0, 0, 0.28);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+  }
+  .btn-theme-opt {
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--text-secondary);
+    border-radius: 6px;
+    padding: 4px 4px;
+    font-size: 0.62rem;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease, transform 0.12s var(--spring-easing), box-shadow 0.16s ease;
+  }
+  .btn-theme-opt:hover {
+    color: var(--text-primary);
+    background: rgba(255, 255, 255, 0.06);
+  }
+  .btn-theme-opt:active {
+    transform: scale(0.96);
+  }
+  .btn-theme-opt.active {
+    background: rgba(56, 189, 248, 0.20);
+    border-color: rgba(56, 189, 248, 0.42);
+    color: #BAE6FD;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
+  }
+
+  /* --------------------------------------------------------------------------
+     LIGHT THEME (Apple Porcelain Light)
+     -------------------------------------------------------------------------- */
+  body[data-theme="light"] {
+    color-scheme: light;
+    --bg-canvas: #F4F6FA;
+    --text-primary: #0F172A;
+    --text-secondary: #475569;
+    --text-muted: #64748B;
+    --accent-sky: #0284C7;
+    background: #F4F6FA;
+    color: var(--text-primary);
+  }
+  body[data-theme="light"] .widget-card {
+    background: linear-gradient(180deg, #FFFFFF 0%, #F4F6FA 100%);
+    border-color: rgba(15, 23, 42, 0.12);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 6px 20px rgba(15, 23, 42, 0.08);
+  }
+  body[data-theme="light"] .widget-header {
+    background: rgba(255, 255, 255, 0.78);
+    border-bottom-color: rgba(15, 23, 42, 0.08);
+  }
+  body[data-theme="light"] .title-icon,
+  body[data-theme="light"] .clock-ist { color: #475569; }
+  body[data-theme="light"] .title-text,
+  body[data-theme="light"] .clock-utc,
+  body[data-theme="light"] .clock-utc .clock-hhmm { color: #0F172A; }
+  body[data-theme="light"] .clock-utc .clock-ss { color: #64748B; }
+  body[data-theme="light"] .controls-divider { background: rgba(15, 23, 42, 0.12); }
+  body[data-theme="light"] .btn-control { color: #475569; }
+  body[data-theme="light"] .btn-control:hover {
+    background: rgba(15, 23, 42, 0.07);
+    color: #0F172A;
+  }
+  body[data-theme="light"] .btn-control.active {
+    background: rgba(2, 132, 199, 0.12);
+    color: #0284C7;
+    border-color: rgba(2, 132, 199, 0.28);
+  }
+  body[data-theme="light"] .btn-control.alert-on {
+    background: rgba(217, 119, 6, 0.12);
+    color: #B45309;
+    border-color: rgba(217, 119, 6, 0.28);
+  }
+  body[data-theme="light"] .btn-control.close:hover {
+    background: rgba(239, 68, 68, 0.14);
+    color: #DC2626;
+    border-color: rgba(239, 68, 68, 0.30);
+  }
+  body[data-theme="light"] .clock-section,
+  body[data-theme="light"] .matrix-header,
+  body[data-theme="light"] .drilldown-header,
+  body[data-theme="light"] .drilldown-summary {
+    background: rgba(15, 23, 42, 0.03);
+    border-bottom-color: rgba(15, 23, 42, 0.08);
+  }
+  body[data-theme="light"] .scan-pill {
+    background: rgba(15, 23, 42, 0.05);
+    border-color: rgba(15, 23, 42, 0.10);
+    color: #334155;
+  }
+  body[data-theme="light"] .scan-pill.window-active {
+    background: rgba(14, 165, 233, 0.13);
+    border-color: rgba(2, 132, 199, 0.35);
+    color: #0369A1;
+  }
+  body[data-theme="light"] .offline-banner {
+    background: rgba(15, 23, 42, 0.05);
+    border-bottom-color: rgba(15, 23, 42, 0.10);
+    color: #334155;
+  }
+  body[data-theme="light"] .alert-banner {
+    background: linear-gradient(90deg, rgba(239, 68, 68, 0.14), rgba(245, 158, 11, 0.12));
+    border-bottom-color: rgba(220, 38, 38, 0.28);
+    color: #991B1B;
+    animation: none;
+  }
+  body[data-theme="light"] .btn-alert-ok {
+    background: rgba(185, 28, 28, 0.12);
+    border-color: rgba(185, 28, 28, 0.28);
+    color: #7F1D1D;
+  }
+  body[data-theme="light"] .btn-alert-ok:hover { background: rgba(185, 28, 28, 0.20); }
+  body[data-theme="light"] .update-banner {
+    background: rgba(14, 165, 233, 0.12);
+    border-bottom-color: rgba(2, 132, 199, 0.25);
+    color: #075985;
+  }
+  body[data-theme="light"] .btn-update-cta {
+    background: #0284C7;
+    border-color: #0369A1;
+    color: #FFFFFF;
+  }
+  body[data-theme="light"] .btn-banner-dismiss { color: #0369A1; }
+  body[data-theme="light"] .btn-banner-dismiss:hover { background: rgba(2, 132, 199, 0.12); color: #0C4A6E; }
+  body[data-theme="light"] .legend-title,
+  body[data-theme="light"] .legend-item { color: #475569; }
+  body[data-theme="light"] .station-box.box-ok {
+    background: #FFFFFF;
+    border-color: rgba(15, 23, 42, 0.09);
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+  }
+  body[data-theme="light"] .station-box.box-ok:hover {
+    background: #FFFFFF;
+    border-color: rgba(15, 23, 42, 0.18);
+    box-shadow: 0 4px 10px rgba(15, 23, 42, 0.09);
+  }
+  body[data-theme="light"] .station-box.box-wait {
+    background: linear-gradient(145deg, rgba(14, 165, 233, 0.14), rgba(255, 255, 255, 0.96));
+    border-color: rgba(2, 132, 199, 0.45);
+    box-shadow: 0 2px 8px rgba(14, 165, 233, 0.12);
+  }
+  body[data-theme="light"] .station-box.box-early {
+    background: linear-gradient(145deg, rgba(234, 179, 8, 0.16), rgba(255, 255, 255, 0.96));
+    border-color: rgba(202, 138, 4, 0.48);
+  }
+  body[data-theme="light"] .station-box.box-sanity {
+    background: linear-gradient(145deg, rgba(245, 158, 11, 0.17), rgba(255, 255, 255, 0.96));
+    border-color: rgba(217, 119, 6, 0.48);
+  }
+  body[data-theme="light"] .station-box.box-late {
+    background: linear-gradient(145deg, rgba(249, 115, 22, 0.15), rgba(255, 255, 255, 0.96));
+    border-color: rgba(234, 88, 12, 0.48);
+  }
+  body[data-theme="light"] .station-box.box-missing {
+    background: linear-gradient(145deg, rgba(239, 68, 68, 0.15), rgba(255, 255, 255, 0.96));
+    border-color: rgba(220, 38, 38, 0.50);
+  }
+  body[data-theme="light"] .station-box.box-offline {
+    background: rgba(15, 23, 42, 0.03);
+    border-color: rgba(15, 23, 42, 0.08);
+  }
+  body[data-theme="light"] .box-id { color: #64748B; }
+  body[data-theme="light"] .box-name { color: #0F172A; }
+  body[data-theme="light"] .box-count { color: #475569; }
+  body[data-theme="light"] .ms-awaiting { background: rgba(15, 23, 42, 0.16); }
+  body[data-theme="light"] .ms-not-scheduled { background: rgba(15, 23, 42, 0.06); }
+  body[data-theme="light"] .tag-wait { background: rgba(14, 165, 233, 0.15); color: #0369A1; }
+  body[data-theme="light"] .tag-early { background: rgba(234, 179, 8, 0.22); color: #854D0E; }
+  body[data-theme="light"] .tag-sanity { background: rgba(245, 158, 11, 0.20); color: #92400E; border-color: rgba(217, 119, 6, 0.35); }
+  body[data-theme="light"] .tag-late { background: rgba(249, 115, 22, 0.18); color: #9A3412; }
+  body[data-theme="light"] .tag-missing { background: rgba(239, 68, 68, 0.18); color: #991B1B; }
+  body[data-theme="light"] .tag-offline { background: rgba(15, 23, 42, 0.08); color: #475569; }
+  body[data-theme="light"] .box-sanity-pill { background: rgba(245, 158, 11, 0.18); border-color: rgba(217, 119, 6, 0.45); color: #92400E; }
+  body[data-theme="light"] .widget-footer {
+    background: rgba(255, 255, 255, 0.85);
+    border-top-color: rgba(15, 23, 42, 0.08);
+  }
+  body[data-theme="light"] .btn-dashboard,
+  body[data-theme="light"] .btn-refresh,
+  body[data-theme="light"] .btn-back,
+  body[data-theme="light"] .btn-done {
+    background: #FFFFFF;
+    border-color: rgba(15, 23, 42, 0.12);
+    color: #1E293B;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+  }
+  body[data-theme="light"] .btn-dashboard:hover,
+  body[data-theme="light"] .btn-refresh:hover,
+  body[data-theme="light"] .btn-back:hover,
+  body[data-theme="light"] .btn-done:hover {
+    background: #F1F5F9;
+    border-color: rgba(15, 23, 42, 0.20);
+    color: #0F172A;
+  }
+  body[data-theme="light"] .drilldown-title,
+  body[data-theme="light"] .feed-obs-time,
+  body[data-theme="light"] .settings-heading,
+  body[data-theme="light"] .setting-label-row { color: #0F172A; }
+  body[data-theme="light"] .feed-card {
+    background: #FFFFFF;
+    border-color: rgba(15, 23, 42, 0.09);
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  }
+  body[data-theme="light"] .feed-card.feed-card-compact {
+    background: rgba(255, 255, 255, 0.72);
+    border-color: rgba(15, 23, 42, 0.07);
+  }
+  body[data-theme="light"] .feed-raw-text {
+    background: #F1F5F9;
+    border-color: rgba(15, 23, 42, 0.08);
+    color: #0F172A;
+  }
+  body[data-theme="light"] .badge-on-time { background: rgba(16, 185, 129, 0.14); color: #047857; border-color: rgba(16, 185, 129, 0.35); }
+  body[data-theme="light"] .badge-wait { background: rgba(14, 165, 233, 0.14); color: #0369A1; border-color: rgba(2, 132, 199, 0.35); }
+  body[data-theme="light"] .badge-early { background: rgba(234, 179, 8, 0.18); color: #854D0E; border-color: rgba(202, 138, 4, 0.38); }
+  body[data-theme="light"] .badge-sanity { background: rgba(245, 158, 11, 0.18); color: #92400E; border-color: rgba(217, 119, 6, 0.40); }
+  body[data-theme="light"] .badge-late { background: rgba(249, 115, 22, 0.16); color: #C2410C; border-color: rgba(234, 88, 12, 0.36); }
+  body[data-theme="light"] .badge-missing { background: rgba(239, 68, 68, 0.16); color: #B91C1C; border-color: rgba(220, 38, 38, 0.38); }
+  body[data-theme="light"] .badge-awaiting { background: rgba(15, 23, 42, 0.06); color: #475569; border-color: rgba(15, 23, 42, 0.12); }
+  body[data-theme="light"] .settings-view { background: #F4F6FA; }
+  body[data-theme="light"] .settings-top {
+    background: rgba(255, 255, 255, 0.90);
+    border-bottom-color: rgba(15, 23, 42, 0.08);
+  }
+  body[data-theme="light"] .setting-group {
+    background: #FFFFFF;
+    border-color: rgba(15, 23, 42, 0.09);
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  }
+  body[data-theme="light"] .theme-segmented {
+    background: #E2E8F0;
+    border-color: rgba(15, 23, 42, 0.08);
+  }
+  body[data-theme="light"] .btn-theme-opt { color: #475569; }
+  body[data-theme="light"] .btn-theme-opt:hover { background: rgba(255, 255, 255, 0.55); color: #0F172A; }
+  body[data-theme="light"] .btn-theme-opt.active {
+    background: #FFFFFF;
+    border-color: rgba(15, 23, 42, 0.10);
+    color: #0284C7;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.12);
+  }
+  body[data-theme="light"] .setting-select,
+  body[data-theme="light"] .setting-input {
+    background: #F8FAFC;
+    border-color: rgba(15, 23, 42, 0.15);
+    color: #0F172A;
+    color-scheme: light;
+  }
+  body[data-theme="light"] .setting-select option { background: #FFFFFF; color: #0F172A; }
+  body[data-theme="light"] .settings-view input[type="checkbox"] {
+    background: rgba(15, 23, 42, 0.18);
+    border-color: rgba(15, 23, 42, 0.15);
+  }
+  body[data-theme="light"] .btn-timing,
+  body[data-theme="light"] .btn-sort,
+  body[data-theme="light"] .setting-action-btn {
+    background: #F1F5F9;
+    border-color: rgba(15, 23, 42, 0.10);
+    color: #334155;
+  }
+  body[data-theme="light"] .btn-timing:hover,
+  body[data-theme="light"] .btn-sort:hover,
+  body[data-theme="light"] .setting-action-btn:hover {
+    background: #E2E8F0;
+    color: #0F172A;
+  }
+  body[data-theme="light"] .btn-timing.active,
+  body[data-theme="light"] .setting-action-btn.primary {
+    background: rgba(2, 132, 199, 0.13);
+    border-color: rgba(2, 132, 199, 0.35);
+    color: #0369A1;
+  }
+  body[data-theme="light"] .reorder-item {
+    background: #F8FAFC;
+    border-color: rgba(15, 23, 42, 0.08);
+    color: #0F172A;
+  }
+  body[data-theme="light"] .btn-shift {
+    background: #E2E8F0;
+    color: #1E293B;
+  }
+  body[data-theme="light"] .btn-save-order {
+    background: rgba(16, 185, 129, 0.14);
+    border-color: rgba(16, 185, 129, 0.35);
+    color: #047857;
+  }
+  body[data-theme="light"] .share-url-pill {
+    background: #F1F5F9;
+    border-color: rgba(15, 23, 42, 0.10);
+    color: #475569;
+  }
+  body[data-theme="light"] .drilldown-feed::-webkit-scrollbar-thumb,
+  body[data-theme="light"] .settings-scroll::-webkit-scrollbar-thumb,
+  body[data-theme="light"] .reorder-list::-webkit-scrollbar-thumb {
+    background: rgba(15, 23, 42, 0.18);
+  }
+  body[data-theme="light"] .mini-status-bar.mini-ok {
+    background: #FFFFFF;
+    border-color: rgba(15, 23, 42, 0.14);
+    color: #0F172A;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  }
+  body[data-theme="light"] .mini-status-bar.mini-wait {
+    background: linear-gradient(135deg, #E0F2FE, #FFFFFF);
+    border-color: rgba(2, 132, 199, 0.45);
+    color: #0369A1;
+  }
+  body[data-theme="light"] .mini-status-bar.mini-early {
+    background: linear-gradient(135deg, #FEF9C3, #FFFFFF);
+    border-color: rgba(202, 138, 4, 0.45);
+    color: #854D0E;
+  }
+  body[data-theme="light"] .mini-status-bar.mini-sanity {
+    background: linear-gradient(135deg, #FEF3C7, #FFFFFF);
+    border-color: rgba(217, 119, 6, 0.48);
+    color: #92400E;
+  }
+  body[data-theme="light"] .mini-status-bar.mini-late {
+    background: linear-gradient(135deg, #FFEDD5, #FFFFFF);
+    border-color: rgba(234, 88, 12, 0.48);
+    color: #9A3412;
+  }
+  body[data-theme="light"] .mini-status-bar.mini-missing {
+    background: linear-gradient(135deg, #FEE2E2, #FFFFFF);
+    border-color: rgba(220, 38, 38, 0.52);
+    color: #991B1B;
+  }
+  body[data-theme="light"] .mini-status-bar.mini-offline {
+    background: #F1F5F9;
+    border-color: rgba(100, 116, 139, 0.32);
+    color: #475569;
+  }
+  body[data-theme="light"] .btn-capsule-expand { color: #475569; }
+  body[data-theme="light"] .btn-capsule-expand:hover { background: rgba(15, 23, 42, 0.08); color: #0F172A; }
+  body[data-theme="light"] .mini-status-bar.has-update .btn-capsule-expand::after { border-color: #FFFFFF; }
+  body[data-theme="light"] .widget-toast {
+    background: rgba(255, 255, 255, 0.96);
+    border-color: rgba(15, 23, 42, 0.14);
+    box-shadow: 0 8px 20px rgba(15, 23, 42, 0.14);
+    color: #0F172A;
+  }
+  body[data-theme="light"] .widget-toast.toast-error { border-color: rgba(220, 38, 38, 0.45); color: #B91C1C; }
+  body[data-theme="light"] .widget-toast.toast-success { border-color: rgba(16, 185, 129, 0.45); color: #047857; }
+
+  /* --------------------------------------------------------------------------
+     APPLE GLASSMORPHISM THEME (Liquid Frosted Glass)
+     -------------------------------------------------------------------------- */
+  body[data-theme="glass"] {
+    background:
+      radial-gradient(circle at 14% 8%, rgba(56, 189, 248, 0.28), transparent 46%),
+      radial-gradient(circle at 86% 90%, rgba(129, 140, 248, 0.24), transparent 50%),
+      linear-gradient(155deg, #0E172A 0%, #16243E 52%, #0C1424 100%);
+  }
+  body[data-theme="glass"] .widget-card {
+    background: linear-gradient(160deg, rgba(255, 255, 255, 0.13) 0%, rgba(255, 255, 255, 0.04) 45%, rgba(15, 23, 42, 0.26) 100%);
+    backdrop-filter: blur(24px) saturate(185%);
+    -webkit-backdrop-filter: blur(24px) saturate(185%);
+    border-color: rgba(255, 255, 255, 0.22);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.30), inset 0 -1px 0 rgba(255, 255, 255, 0.06);
+  }
+  body[data-theme="glass"] .widget-header {
+    background: rgba(255, 255, 255, 0.06);
+    border-bottom-color: rgba(255, 255, 255, 0.14);
+  }
+  body[data-theme="glass"] .clock-section,
+  body[data-theme="glass"] .matrix-header,
+  body[data-theme="glass"] .drilldown-header,
+  body[data-theme="glass"] .drilldown-summary {
+    background: rgba(255, 255, 255, 0.035);
+    border-bottom-color: rgba(255, 255, 255, 0.11);
+  }
+  body[data-theme="glass"] .scan-pill {
+    background: rgba(255, 255, 255, 0.10);
+    border-color: rgba(255, 255, 255, 0.18);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  }
+  body[data-theme="glass"] .station-box {
+    backdrop-filter: blur(12px) saturate(160%);
+    -webkit-backdrop-filter: blur(12px) saturate(160%);
+  }
+  body[data-theme="glass"] .station-box.box-ok {
+    background: linear-gradient(155deg, rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0.04));
+    border-color: rgba(255, 255, 255, 0.18);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.26), 0 4px 14px rgba(2, 6, 23, 0.22);
+  }
+  body[data-theme="glass"] .station-box.box-ok:hover {
+    background: linear-gradient(155deg, rgba(255, 255, 255, 0.17), rgba(255, 255, 255, 0.07));
+    border-color: rgba(255, 255, 255, 0.30);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.34), 0 6px 16px rgba(2, 6, 23, 0.30);
+  }
+  body[data-theme="glass"] .station-box.box-wait {
+    background: linear-gradient(145deg, rgba(56, 189, 248, 0.22), rgba(14, 165, 233, 0.08));
+    border-color: rgba(125, 211, 252, 0.52);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 4px 14px rgba(14, 165, 233, 0.18);
+  }
+  body[data-theme="glass"] .station-box.box-early {
+    background: linear-gradient(145deg, rgba(250, 204, 21, 0.22), rgba(161, 98, 7, 0.10));
+    border-color: rgba(250, 204, 21, 0.50);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 4px 12px rgba(234, 179, 8, 0.16);
+  }
+  body[data-theme="glass"] .station-box.box-sanity {
+    background: linear-gradient(145deg, rgba(251, 191, 36, 0.24), rgba(180, 83, 9, 0.11));
+    border-color: rgba(251, 191, 36, 0.56);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 4px 12px rgba(245, 158, 11, 0.18);
+  }
+  body[data-theme="glass"] .station-box.box-late {
+    background: linear-gradient(145deg, rgba(251, 146, 60, 0.26), rgba(194, 65, 12, 0.12));
+    border-color: rgba(251, 146, 60, 0.58);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 4px 14px rgba(249, 115, 22, 0.20);
+  }
+  body[data-theme="glass"] .station-box.box-missing {
+    background: linear-gradient(145deg, rgba(248, 113, 113, 0.28), rgba(153, 27, 27, 0.14));
+    border-color: rgba(248, 113, 113, 0.65);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 4px 14px rgba(239, 68, 68, 0.24);
+  }
+  body[data-theme="glass"] .widget-footer {
+    background: rgba(15, 23, 42, 0.26);
+    border-top-color: rgba(255, 255, 255, 0.13);
+  }
+  body[data-theme="glass"] .btn-dashboard,
+  body[data-theme="glass"] .btn-refresh,
+  body[data-theme="glass"] .btn-back,
+  body[data-theme="glass"] .btn-done {
+    background: rgba(255, 255, 255, 0.11);
+    border-color: rgba(255, 255, 255, 0.20);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.20);
+  }
+  body[data-theme="glass"] .btn-dashboard:hover,
+  body[data-theme="glass"] .btn-refresh:hover,
+  body[data-theme="glass"] .btn-back:hover,
+  body[data-theme="glass"] .btn-done:hover {
+    background: rgba(255, 255, 255, 0.18);
+    border-color: rgba(255, 255, 255, 0.30);
+  }
+  body[data-theme="glass"] .settings-view {
+    background: transparent;
+  }
+  body[data-theme="glass"] .settings-top {
+    background: rgba(15, 23, 42, 0.42);
+    border-bottom-color: rgba(255, 255, 255, 0.14);
+    backdrop-filter: blur(18px);
+  }
+  body[data-theme="glass"] .setting-group,
+  body[data-theme="glass"] .feed-card {
+    background: rgba(255, 255, 255, 0.08);
+    border-color: rgba(255, 255, 255, 0.16);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
+    backdrop-filter: blur(14px);
+  }
+  body[data-theme="glass"] .theme-segmented {
+    background: rgba(15, 23, 42, 0.36);
+    border-color: rgba(255, 255, 255, 0.16);
+  }
+  body[data-theme="glass"] .btn-theme-opt.active {
+    background: rgba(255, 255, 255, 0.20);
+    border-color: rgba(255, 255, 255, 0.36);
+    color: #FFFFFF;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.30), 0 2px 8px rgba(2, 6, 23, 0.24);
+  }
+  body[data-theme="glass"] .mini-status-bar.mini-ok {
+    background: linear-gradient(135deg, rgba(30, 41, 59, 0.88), rgba(15, 23, 42, 0.92));
+    border-color: rgba(255, 255, 255, 0.24);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.26);
+  }
+  body[data-theme="glass"] .widget-toast {
+    background: rgba(15, 23, 42, 0.86);
+    border-color: rgba(255, 255, 255, 0.24);
+    backdrop-filter: blur(16px);
+  }
 </style>
 </head>
 <body>
@@ -4740,6 +5252,38 @@ WIDGET_HTML = """<!DOCTYPE html>
 
     <div class="settings-scroll" id="settingsScroll">
     <div class="settings-eyebrow">APPEARANCE &amp; ALERTS</div>
+
+    <!-- Theme Switcher -->
+    <div class="setting-group">
+      <div class="setting-label-row">
+        <span>Theme</span>
+        <span class="setting-val-tag" id="themeVal">Dark</span>
+      </div>
+      <div class="theme-segmented" role="group" aria-label="Widget Theme">
+        <button type="button" class="btn-theme-opt active" data-theme-opt="dark" onclick="changeTheme('dark')">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+          </svg>
+          <span>Dark</span>
+        </button>
+        <button type="button" class="btn-theme-opt" data-theme-opt="light" onclick="changeTheme('light')">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2"></path><path d="M12 20v2"></path>
+            <path d="m4.93 4.93 1.41 1.41"></path><path d="m17.66 17.66 1.41 1.41"></path>
+            <path d="M2 12h2"></path><path d="M20 12h2"></path>
+            <path d="m6.34 17.66-1.41 1.41"></path><path d="m19.07 4.93-1.41 1.41"></path>
+          </svg>
+          <span>Light</span>
+        </button>
+        <button type="button" class="btn-theme-opt" data-theme-opt="glass" onclick="changeTheme('glass')">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"></path>
+          </svg>
+          <span>Apple Glass</span>
+        </button>
+      </div>
+    </div>
 
     <!-- Opacity Level Changer -->
     <div class="setting-group">
@@ -5330,6 +5874,29 @@ WIDGET_HTML = """<!DOCTYPE html>
     window.addEventListener('blur', onUp);
   }
 
+  let currentTheme = 'dark';
+  const THEME_LABELS = { dark: 'Dark', light: 'Light', glass: 'Apple Glass' };
+
+  function applyThemeUI(theme, skipPersist) {
+    const t = (theme === 'light' || theme === 'glass') ? theme : 'dark';
+    currentTheme = t;
+    document.body.setAttribute('data-theme', t);
+    const valTag = document.getElementById('themeVal');
+    if (valTag) valTag.innerText = THEME_LABELS[t] || 'Dark';
+    document.querySelectorAll('.btn-theme-opt[data-theme-opt]').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.themeOpt === t);
+    });
+    const slider = document.getElementById('opacitySlider');
+    if (slider) changeOpacity(slider.value, true);
+    if (!skipPersist && window.pywebview && window.pywebview.api && window.pywebview.api.set_theme) {
+      window.pywebview.api.set_theme(t);
+    }
+  }
+
+  function changeTheme(theme) {
+    applyThemeUI(theme, false);
+  }
+
   function changeOpacity(val, skipPersist) {
     const num = Math.max(30, Math.min(100, parseInt(val, 10) || 88));
     const alpha = (num / 100).toFixed(2);
@@ -5338,9 +5905,11 @@ WIDGET_HTML = """<!DOCTYPE html>
     const slider = document.getElementById('opacitySlider');
     slider.value = String(num);
     const fillPct = Math.round(((num - 30) / 70) * 100);
-    slider.style.background = `linear-gradient(to right, rgba(56, 189, 248, 0.78) 0%, rgba(56, 189, 248, 0.78) ${fillPct}%, rgba(255, 255, 255, 0.16) ${fillPct}%, rgba(255, 255, 255, 0.16) 100%)`;
-    if (window.pywebview && window.pywebview.api && window.pywebview.api.set_opacity) {
-      window.pywebview.api.set_opacity(num, !skipPersist);
+    const fillCol = currentTheme === 'light' ? 'rgba(2, 132, 199, 0.78)' : 'rgba(56, 189, 248, 0.78)';
+    const trackCol = currentTheme === 'light' ? 'rgba(15, 23, 42, 0.14)' : 'rgba(255, 255, 255, 0.16)';
+    slider.style.background = `linear-gradient(to right, ${fillCol} 0%, ${fillCol} ${fillPct}%, ${trackCol} ${fillPct}%, ${trackCol} 100%)`;
+    if (!skipPersist && window.pywebview && window.pywebview.api && window.pywebview.api.set_opacity) {
+      window.pywebview.api.set_opacity(num, true);
     }
   }
 
@@ -5416,8 +5985,11 @@ WIDGET_HTML = """<!DOCTYPE html>
       if (tag) tag.innerText = enabled ? 'Enabled' : 'Disabled';
     }
 
-    // Hydrate Persistent UI Settings (Opacity, Sound, Pin, Compact)
+    // Hydrate Persistent UI Settings (Theme, Opacity, Sound, Pin, Compact)
     const ui = data.ui_settings || {};
+    if (!isSettingsOpen && ui.theme !== undefined) {
+      applyThemeUI(ui.theme, true);
+    }
     if (!isSettingsOpen && ui.opacity !== undefined) {
       changeOpacity(ui.opacity, true);
     }
@@ -6601,6 +7173,9 @@ def main():
     init_logical_x = int(round(pos_x / init_scale))
     init_logical_y = int(round(pos_y / init_scale))
 
+    init_theme = str(ui.get("theme", "dark")).lower()
+    init_bg = "#F4F6FA" if init_theme == "light" else ("#121A2C" if init_theme == "glass" else "#14161A")
+
     _widget_window = webview.create_window(
         title="IMD SYNOP SLA Widget",
         html=WIDGET_HTML,
@@ -6616,7 +7191,7 @@ def main():
         shadow=False,
         on_top=bool(api.is_compact or api.is_pinned),
         transparent=False,
-        background_color="#14161A",
+        background_color=init_bg,
     )
 
     def _save_pos(*args):
@@ -6663,7 +7238,7 @@ def main():
             if get_widget_hwnd():
                 break
             time.sleep(0.05)
-        apply_window_chrome()
+        apply_window_chrome(init_theme)
         apply_window_geometry(target_w, target_h, api.is_compact, target_x=pos_x, target_y=pos_y)
         apply_topmost_state(bool(api.is_compact or api.is_pinned), ensure_visible=True)
         if api.is_compact:
