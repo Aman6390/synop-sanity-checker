@@ -137,7 +137,7 @@ DEFAULT_POLLING_SETTINGS = {
     "early_exit_on_complete": True,  # drop to idle as soon as all stations report
 }
 
-APP_VERSION = "1.2.6"
+APP_VERSION = "1.2.7"
 GITHUB_REPO = "Aman6390/synop-sanity-checker"
 GITHUB_RELEASE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 SHARE_APP_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -4941,7 +4941,7 @@ WIDGET_HTML = """<!DOCTYPE html>
     <div class="setting-group">
       <div class="setting-label-row">
         <span>App Updates (OTA)</span>
-        <span class="setting-val-tag" id="appVersionTag">v1.2.6</span>
+        <span class="setting-val-tag" id="appVersionTag">v1.2.7</span>
       </div>
       <div id="updateStatusText" style="font-size: 0.62rem; color: var(--text-secondary);">
         Check GitHub Releases for the latest Windows build.
