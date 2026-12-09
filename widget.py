@@ -137,7 +137,7 @@ DEFAULT_POLLING_SETTINGS = {
     "early_exit_on_complete": True,  # drop to idle as soon as all stations report
 }
 
-APP_VERSION = "1.2.5"
+APP_VERSION = "1.2.6"
 GITHUB_REPO = "Aman6390/synop-sanity-checker"
 GITHUB_RELEASE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 SHARE_APP_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -1041,7 +1041,7 @@ class UpdateManager:
     MAX_CHECKSUM_BYTES = 64 * 1024
     MAX_BINARY_BYTES = 150 * 1024 * 1024
     MIN_BINARY_BYTES = 1 * 1024 * 1024
-    CHECK_COOLDOWN_SECS = 2 * 3600
+    CHECK_COOLDOWN_SECS = 60
     ALLOWED_HOSTS = {
         "github.com",
         "api.github.com",
@@ -1430,13 +1430,21 @@ class UpdateManager:
 
     def _build_windows_updater_script(self, pid: int, staged_exe: str, target_exe: str) -> str:
         backup_exe = f"{target_exe}.bak"
+        target_dir = os.path.dirname(os.path.abspath(target_exe)) or "."
         return (
             "@echo off\r\n"
             "setlocal\r\n"
             f'set "SRC={staged_exe}"\r\n'
             f'set "DST={target_exe}"\r\n'
             f'set "BAK={backup_exe}"\r\n'
-            "ping -n 2 127.0.0.1 >NUL\r\n"
+            'set "PYINSTALLER_RESET_ENVIRONMENT=1"\r\n'
+            'set "_PYI_PARENT_PROCESS_LEVEL="\r\n'
+            'set "_PYI_APPLICATION_HOME_DIR="\r\n'
+            'set "_PYI_ARCHIVE_FILE="\r\n'
+            'set "_PYI_SPLASH_IPC="\r\n'
+            'set "_MEIPASS="\r\n'
+            'set "_MEIPASS2="\r\n'
+            "ping -n 4 127.0.0.1 >NUL\r\n"
             "for /L %%i in (1,1,30) do (\r\n"
             '  if exist "%BAK%" del /F /Q "%BAK%" >NUL 2>&1\r\n'
             '  if exist "%DST%" (\r\n'
@@ -1458,7 +1466,7 @@ class UpdateManager:
             ")\r\n"
             'del /F /Q "%SRC%" >NUL 2>&1\r\n'
             'if exist "%BAK%" del /F /Q "%BAK%" >NUL 2>&1\r\n'
-            'start "" "%DST%"\r\n'
+            f'start "" /D "{target_dir}" "%DST%"\r\n'
             'del /F /Q "%~f0" >NUL 2>&1\r\n'
         )
 
@@ -1631,7 +1639,20 @@ class UpdateManager:
             with open(updater_cmd, "w", encoding="utf-8") as f:
                 f.write(script_text)
 
-            # Use CREATE_NO_WINDOW without DETACHED_PROCESS so cmd.exe and child commands never spawn visible consoles
+            # Use CREATE_NO_WINDOW without DETACHED_PROCESS so cmd.exe and child commands never spawn visible consoles.
+            # Strip PyInstaller onefile env vars so the relaunched EXE unpacks cleanly instead of reusing the exiting _MEI dir.
+            clean_env = os.environ.copy()
+            for pyi_var in (
+                "_PYI_PARENT_PROCESS_LEVEL",
+                "_PYI_APPLICATION_HOME_DIR",
+                "_PYI_ARCHIVE_FILE",
+                "_PYI_SPLASH_IPC",
+                "_MEIPASS",
+                "_MEIPASS2",
+            ):
+                clean_env.pop(pyi_var, None)
+            clean_env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+
             creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
             startupinfo = subprocess.STARTUPINFO()
             startupinfo.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 0)
@@ -1639,6 +1660,7 @@ class UpdateManager:
             subprocess.Popen(
                 ["cmd.exe", "/c", updater_cmd],
                 cwd=self.updates_dir,
+                env=clean_env,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -4919,7 +4941,7 @@ WIDGET_HTML = """<!DOCTYPE html>
     <div class="setting-group">
       <div class="setting-label-row">
         <span>App Updates (OTA)</span>
-        <span class="setting-val-tag" id="appVersionTag">v1.2.5</span>
+        <span class="setting-val-tag" id="appVersionTag">v1.2.6</span>
       </div>
       <div id="updateStatusText" style="font-size: 0.62rem; color: var(--text-secondary);">
         Check GitHub Releases for the latest Windows build.
@@ -6297,7 +6319,14 @@ WIDGET_HTML = """<!DOCTYPE html>
     try {
       const stageRaw = await window.pywebview.api.stage_update(res.download_url, res.expected_sha256 || '');
       const stageRes = JSON.parse(stageRaw);
-      if (!stageRes.success) return;
+      if (!stageRes.success) {
+        applyUpdateStateUI(res);
+        if (statusEl) {
+          statusEl.innerText = stageRes.error || 'Background update download failed.';
+          statusEl.style.color = '#FCA5A5';
+        }
+        return;
+      }
       stagedUpdateTag = verLabel;
       applyUpdateStateUI(res);
       if (dismissedUpdateTag === verLabel || !autoInstallUpdatesEnabled) return;
@@ -6325,6 +6354,11 @@ WIDGET_HTML = """<!DOCTYPE html>
       }, 1000);
     } catch (e) {
       console.warn('Background update staging skipped:', e);
+      applyUpdateStateUI(res);
+      if (statusEl) {
+        statusEl.innerText = 'Background update download failed. Click Install to retry.';
+        statusEl.style.color = '#FCA5A5';
+      }
     }
   }
 

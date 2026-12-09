@@ -289,12 +289,20 @@ def test_sound_mute_persists_across_restart_and_ota_update_manager(tmp_path, mon
         assert r3["tag_name"] == "v10.0.0"
         assert r3["expected_sha256"] == "b" * 64
 
+    # Cooldown must be short enough that 2h periodic checks and restarts never skip GitHub checks
+    assert widget.UpdateManager.CHECK_COOLDOWN_SECS <= 300
+    assert "if (!stageRes.success)" in widget.WIDGET_HTML
+    assert "Background update download failed" in widget.WIDGET_HTML
+
     # Verify Windows updater script never uses tasklist/find/timeout and never combines DETACHED_PROCESS
     script = mgr._build_windows_updater_script(1234, r"C:\tmp\new.exe", r"E:\app\IMD-SYNOP-Widget.exe")
     assert "tasklist" not in script.lower()
     assert "find " not in script.lower()
     assert "timeout " not in script.lower()
+    assert "ping -n 4 127.0.0.1" in script
     assert "ping -n 2 127.0.0.1" in script
+    assert "PYINSTALLER_RESET_ENVIRONMENT=1" in script
+    assert 'start "" /D "E:\\app" "%DST%"' in script
     assert "copy /Y" in script
     if os.name == "nt":
         staged_file = tmp_path / "updates" / "IMD-SYNOP-Widget.new.exe"
@@ -302,6 +310,9 @@ def test_sound_mute_persists_across_restart_and_ota_update_manager(tmp_path, mon
         staged_file.write_bytes(b"MZ" + b"\x00" * 100)
         mgr._staged_exe = str(staged_file)
         monkeypatch.setattr(widget.sys, "frozen", True, raising=False)
+        monkeypatch.setenv("_PYI_PARENT_PROCESS_LEVEL", "1")
+        monkeypatch.setenv("_PYI_APPLICATION_HOME_DIR", r"C:\Temp\_MEI_OLD")
+        monkeypatch.setenv("_MEIPASS2", r"C:\Temp\_MEI_OLD")
         with patch("widget.subprocess.Popen") as mock_popen:
             with patch("widget.threading.Timer"):
                 res_apply = mgr.apply_staged_update()
@@ -310,6 +321,10 @@ def test_sound_mute_persists_across_restart_and_ota_update_manager(tmp_path, mon
         assert popen_kwargs["creationflags"] & widget.subprocess.CREATE_NO_WINDOW
         assert not (popen_kwargs["creationflags"] & getattr(widget.subprocess, "DETACHED_PROCESS", 0x00000008))
         assert popen_kwargs["stdin"] == widget.subprocess.DEVNULL
+        passed_env = popen_kwargs["env"]
+        assert passed_env["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
+        for pyi_var in ("_PYI_PARENT_PROCESS_LEVEL", "_PYI_APPLICATION_HOME_DIR", "_PYI_ARCHIVE_FILE", "_MEIPASS", "_MEIPASS2"):
+            assert pyi_var not in passed_env
 
 
 def test_compact_capsule_stays_in_taskbar_and_above_tray(monkeypatch):
