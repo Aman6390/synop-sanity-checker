@@ -174,16 +174,20 @@ def test_sound_mute_persists_across_restart_and_ota_update_manager(tmp_path, mon
     loaded = wb2.load_ui_settings()
     assert loaded["sound_enabled"] is False
 
-    # Theme persistence & CSS markers (dark, light, apple glass)
+    # Theme persistence & CSS markers (dark, light, apple glass, minimal)
     assert widget.DEFAULT_UI_SETTINGS["theme"] == "dark"
     assert api.set_theme("light") == "light"
     assert widget.WidgetBackend().load_ui_settings()["theme"] == "light"
     assert api.set_theme("glass") == "glass"
     assert widget.WidgetBackend().load_ui_settings()["theme"] == "glass"
+    assert api.set_theme("minimal") == "minimal"
+    assert widget.WidgetBackend().load_ui_settings()["theme"] == "minimal"
     assert api.set_theme("invalid-theme") == "dark"
     assert 'data-theme="light"' in widget.WIDGET_HTML
     assert 'data-theme="glass"' in widget.WIDGET_HTML
+    assert 'data-theme="minimal"' in widget.WIDGET_HTML
     assert "Apple Glass" in widget.WIDGET_HTML
+    assert "Ultra Minimal" in widget.WIDGET_HTML
     assert "applyThemeUI" in widget.WIDGET_HTML
 
     # Semver & URL allowlist checks

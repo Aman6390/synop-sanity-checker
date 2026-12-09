@@ -137,7 +137,7 @@ DEFAULT_POLLING_SETTINGS = {
     "early_exit_on_complete": True,  # drop to idle as soon as all stations report
 }
 
-APP_VERSION = "1.2.8"
+APP_VERSION = "1.2.9"
 GITHUB_REPO = "Aman6390/synop-sanity-checker"
 GITHUB_RELEASE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 SHARE_APP_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -146,7 +146,7 @@ SHARE_APP_TEXT = (
     f"{SHARE_APP_URL}"
 )
 
-VALID_THEMES = ("dark", "light", "glass")
+VALID_THEMES = ("dark", "light", "glass", "minimal")
 
 DEFAULT_UI_SETTINGS = {
     "opacity": 88,
@@ -1743,6 +1743,7 @@ DWMWCP_ROUND = 2
 DARK_BORDER_BGR = 0x001A1614  # #14161A in COLORREF BGR
 LIGHT_BORDER_BGR = 0x00E8E2DC  # #DCE2E8 in COLORREF BGR
 GLASS_BORDER_BGR = 0x004A3424  # #24344A in COLORREF BGR
+MINIMAL_BORDER_BGR = 0x000E0C0B  # #0B0C0E in COLORREF BGR
 MONITOR_DEFAULTTONEAREST = 2
 MDT_EFFECTIVE_DPI = 0
 TASKBAR_WINDOW_CLASSES = ("Shell_TrayWnd", "Shell_SecondaryTrayWnd")
@@ -2043,6 +2044,9 @@ def apply_window_chrome(theme: Optional[str] = None) -> None:
     elif theme == "glass":
         rgb = (18, 26, 44)
         border_bgr = GLASS_BORDER_BGR
+    elif theme == "minimal":
+        rgb = (11, 12, 14)
+        border_bgr = MINIMAL_BORDER_BGR
     else:
         rgb = (20, 22, 26)
         border_bgr = DARK_BORDER_BGR
@@ -4512,7 +4516,7 @@ WIDGET_HTML = """<!DOCTYPE html>
   /* Theme Segmented Selector */
   .theme-segmented {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(2, 1fr);
     gap: 4px;
     padding: 3px;
     border-radius: 8px;
@@ -4988,6 +4992,205 @@ WIDGET_HTML = """<!DOCTYPE html>
     border-color: rgba(255, 255, 255, 0.24);
     backdrop-filter: blur(16px);
   }
+
+  /* --------------------------------------------------------------------------
+     ULTRA-MINIMALIST THEME (Pure Station Information Only)
+     -------------------------------------------------------------------------- */
+  body[data-theme="minimal"] {
+    --bg-canvas: #0B0C0E;
+    --text-primary: #F1F5F9;
+    --text-secondary: #94A3B8;
+    --text-muted: #64748B;
+    background: #0B0C0E;
+  }
+  body[data-theme="minimal"] .widget-card {
+    background: #0B0C0E;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    box-shadow: none;
+    border-radius: 8px;
+  }
+  /* Strip all non-station chrome: title, cloud icon, live dot, clocks, scan pill, legend, banners, footer */
+  body[data-theme="minimal"] .title-area,
+  body[data-theme="minimal"] .controls-divider,
+  body[data-theme="minimal"] .clock-section,
+  body[data-theme="minimal"] .matrix-header,
+  body[data-theme="minimal"] .offline-banner,
+  body[data-theme="minimal"] .alert-banner,
+  body[data-theme="minimal"] .update-banner,
+  body[data-theme="minimal"] #viewMatrix .widget-footer,
+  body[data-theme="minimal"] .station-box.box-wait::after {
+    display: none !important;
+  }
+  /* Whisper-quiet drag strip at top; controls stay unobtrusive until hover */
+  body[data-theme="minimal"] .widget-header {
+    padding: 3px 6px 0 6px;
+    border-bottom: none;
+    min-height: 18px;
+    justify-content: flex-end;
+  }
+  body[data-theme="minimal"] .controls-area {
+    opacity: 0.16;
+    transition: opacity 0.16s ease;
+  }
+  body[data-theme="minimal"] .widget-card:hover .controls-area,
+  body[data-theme="minimal"] .controls-area:focus-within {
+    opacity: 0.92;
+  }
+  body[data-theme="minimal"] .btn-control {
+    width: 18px;
+    height: 18px;
+    border-radius: 4px;
+    color: #94A3B8;
+  }
+  body[data-theme="minimal"] .btn-control.active,
+  body[data-theme="minimal"] .btn-control.alert-on {
+    background: transparent;
+    border-color: transparent;
+  }
+  /* Pure 12-row typographic station matrix */
+  body[data-theme="minimal"] .matrix-body {
+    grid-template-columns: 1fr;
+    grid-auto-rows: 1fr;
+    gap: 0;
+    padding: 2px 10px 8px 10px;
+  }
+  body[data-theme="minimal"] .station-box {
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+    padding: 0 4px;
+    border: none !important;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.05) !important;
+    border-radius: 0;
+    background: transparent !important;
+    box-shadow: none !important;
+    animation: none !important;
+    transform: none !important;
+  }
+  body[data-theme="minimal"] .station-box:last-child {
+    border-bottom: none !important;
+  }
+  body[data-theme="minimal"] .station-box:hover {
+    background: rgba(255, 255, 255, 0.03) !important;
+  }
+  body[data-theme="minimal"] .box-top,
+  body[data-theme="minimal"] .box-bottom {
+    display: contents;
+  }
+  body[data-theme="minimal"] .box-name {
+    order: 1;
+    flex: 1;
+    min-width: 0;
+    font-size: 0.77rem;
+    font-weight: 500;
+    color: #F1F5F9;
+    margin: 0;
+  }
+  body[data-theme="minimal"] .box-id-wrap {
+    order: 2;
+    flex-shrink: 0;
+    width: 48px;
+    justify-content: flex-end;
+  }
+  body[data-theme="minimal"] .box-id {
+    font-size: 0.62rem;
+    color: #64748B;
+  }
+  body[data-theme="minimal"] .box-sanity-pill {
+    background: transparent;
+    border: none;
+    padding: 0;
+    color: #FBBF24;
+  }
+  body[data-theme="minimal"] .box-dots {
+    order: 3;
+    flex-shrink: 0;
+    gap: 2px;
+  }
+  body[data-theme="minimal"] .mini-slot {
+    width: 3px;
+    height: 9px;
+    border-radius: 1px;
+  }
+  body[data-theme="minimal"] .ms-pending {
+    animation: none;
+  }
+  body[data-theme="minimal"] .box-count {
+    order: 4;
+    width: 24px;
+    text-align: right;
+    font-size: 0.62rem;
+    color: #64748B;
+    flex-shrink: 0;
+  }
+  body[data-theme="minimal"] .tag-ok-dot {
+    order: 5;
+    width: 5px;
+    height: 5px;
+    margin-left: 41px;
+    margin-right: 2px;
+    box-shadow: none;
+  }
+  body[data-theme="minimal"] .box-status-tag {
+    order: 5;
+    width: 48px;
+    justify-content: flex-end;
+    background: transparent !important;
+    border: none !important;
+    padding: 0;
+    font-size: 0.58rem;
+    letter-spacing: 0.02em;
+  }
+  body[data-theme="minimal"] .tag-wait { color: #38BDF8; }
+  body[data-theme="minimal"] .tag-wait-dot { display: none; }
+  body[data-theme="minimal"] .tag-early { color: #FACC15; }
+  body[data-theme="minimal"] .tag-sanity { color: #FBBF24; }
+  body[data-theme="minimal"] .tag-late { color: #FB923C; }
+  body[data-theme="minimal"] .tag-missing { color: #F87171; }
+  body[data-theme="minimal"] .tag-offline { color: #64748B; }
+  /* Minimalist Drilldown & Settings & Capsule */
+  body[data-theme="minimal"] .drilldown-header,
+  body[data-theme="minimal"] .drilldown-summary,
+  body[data-theme="minimal"] .settings-top {
+    background: #0B0C0E;
+    border-bottom-color: rgba(255, 255, 255, 0.06);
+  }
+  body[data-theme="minimal"] .drilldown-summary > span:last-child {
+    display: none;
+  }
+  body[data-theme="minimal"] .feed-card {
+    background: transparent;
+    border: none;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 0;
+    padding: 6px 6px 6px 8px;
+  }
+  body[data-theme="minimal"] .feed-raw-text {
+    background: transparent;
+    border: none;
+    padding: 2px 0 0 0;
+    color: #CBD5E1;
+  }
+  body[data-theme="minimal"] #viewDrilldown .widget-footer {
+    background: #0B0C0E;
+    border-top-color: rgba(255, 255, 255, 0.06);
+  }
+  body[data-theme="minimal"] .settings-view {
+    background: #0B0C0E;
+  }
+  body[data-theme="minimal"] .setting-group {
+    background: rgba(255, 255, 255, 0.02);
+    border-color: rgba(255, 255, 255, 0.06);
+  }
+  body[data-theme="minimal"] .mini-status-bar {
+    background: #0B0C0E !important;
+    box-shadow: none !important;
+    animation: none !important;
+  }
+  body[data-theme="minimal"] .mini-status-bar .capsule-dot {
+    box-shadow: none !important;
+    animation: none !important;
+  }
 </style>
 </head>
 <body>
@@ -5282,6 +5485,14 @@ WIDGET_HTML = """<!DOCTYPE html>
           </svg>
           <span>Apple Glass</span>
         </button>
+        <button type="button" class="btn-theme-opt" data-theme-opt="minimal" onclick="changeTheme('minimal')">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="4" y1="7" x2="20" y2="7"></line>
+            <line x1="4" y1="12" x2="20" y2="12"></line>
+            <line x1="4" y1="17" x2="14" y2="17"></line>
+          </svg>
+          <span>Minimal</span>
+        </button>
       </div>
     </div>
 
@@ -5485,7 +5696,7 @@ WIDGET_HTML = """<!DOCTYPE html>
     <div class="setting-group">
       <div class="setting-label-row">
         <span>App Updates (OTA)</span>
-        <span class="setting-val-tag" id="appVersionTag">v1.2.7</span>
+        <span class="setting-val-tag" id="appVersionTag">v1.2.9</span>
       </div>
       <div id="updateStatusText" style="font-size: 0.62rem; color: var(--text-secondary);">
         Check GitHub Releases for the latest Windows build.
@@ -5875,10 +6086,10 @@ WIDGET_HTML = """<!DOCTYPE html>
   }
 
   let currentTheme = 'dark';
-  const THEME_LABELS = { dark: 'Dark', light: 'Light', glass: 'Apple Glass' };
+  const THEME_LABELS = { dark: 'Dark', light: 'Light', glass: 'Apple Glass', minimal: 'Ultra Minimal' };
 
   function applyThemeUI(theme, skipPersist) {
-    const t = (theme === 'light' || theme === 'glass') ? theme : 'dark';
+    const t = (theme === 'light' || theme === 'glass' || theme === 'minimal') ? theme : 'dark';
     currentTheme = t;
     document.body.setAttribute('data-theme', t);
     const valTag = document.getElementById('themeVal');
@@ -7174,7 +7385,11 @@ def main():
     init_logical_y = int(round(pos_y / init_scale))
 
     init_theme = str(ui.get("theme", "dark")).lower()
-    init_bg = "#F4F6FA" if init_theme == "light" else ("#121A2C" if init_theme == "glass" else "#14161A")
+    init_bg = (
+        "#F4F6FA" if init_theme == "light"
+        else ("#121A2C" if init_theme == "glass"
+        else ("#0B0C0E" if init_theme == "minimal" else "#14161A"))
+    )
 
     _widget_window = webview.create_window(
         title="IMD SYNOP SLA Widget",
