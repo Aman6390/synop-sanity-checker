@@ -142,7 +142,7 @@ def perform_fetch_and_eval():
     with _fetch_lock:
         try:
             raw_text = fetcher.fetch_live_data()
-            parsed = GTSParser.parse_bulletin_stream(raw_text)
+            parsed = GTSParser.parse_bulletin_stream(raw_text, ref_utc=datetime.now(timezone.utc))
             with state_lock:
                 state["parsed_data"] = parsed
                 evaluate_all_stations()

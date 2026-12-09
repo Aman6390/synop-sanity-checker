@@ -174,7 +174,7 @@ def perform_data_fetch() -> tuple[bool, str]:
             return False, f"Failed to fetch live feed: {e}"
 
     if raw_text:
-        parsed = GTSParser.parse_bulletin_stream(raw_text)
+        parsed = GTSParser.parse_bulletin_stream(raw_text, ref_utc=datetime.now(timezone.utc))
         st.session_state["parsed_data"] = parsed
         st.session_state["last_fetch_time"] = datetime.now(timezone.utc)
         st.session_state["last_fetch_source"] = source

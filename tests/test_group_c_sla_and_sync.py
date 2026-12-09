@@ -181,3 +181,136 @@ def test_startup_backfill_batch_cron_and_verified_live_transition(tmp_path, monk
     )
     assert ts_col["42027_2026-12-08_0300"]["verified_live"] is False
     assert ts_col["42027_2026-12-08_0300"]["source"] == "github_actions_snapshot"
+
+
+def test_delayed_batch_cron_at_0000_does_not_self_verify_remaining_stations(tmp_path, monkeypatch):
+    from unittest.mock import patch
+    import widget
+
+    raw_00z = (
+        "ZCZC 001\nSMIN90 VISR 090000\nAAXX 09004\n"
+        "42027 32596 41504 10042 20018=\n"
+        "42056 32966 20000 10185 20120=\n"
+        "42045 32966 31202 10060 20030=\n"
+        "NNNN\n"
+    )
+    cfgs = [
+        {"id": "42027", "name": "Srinagar", "state": "J&K", "required_hours": ["0000"]},
+        {"id": "42056", "name": "Jammu", "state": "J&K", "required_hours": ["0000"]},
+        {"id": "42045", "name": "Banihal", "state": "J&K", "required_hours": ["0000"]},
+    ]
+
+    # 1. Delayed batch cron (+76.9m) with no prior 0000 poll must mark ALL stations as unverified snapshot
+    ts_batch = {}
+    collect_timestamps.collect_timestamps_from_stream(
+        raw_00z,
+        cfgs,
+        ts_batch,
+        datetime(2026, 12, 9, 1, 16, 55, tzinfo=timezone.utc),
+        prev_updated_utc=None,
+    )
+    for sid in ("42027", "42056", "42045"):
+        entry = ts_batch[f"{sid}_2026-12-09_0000"]
+        assert entry["verified_live"] is False
+        assert entry["source"] == "github_actions_snapshot"
+
+    # 2. Genuine incremental arrival: 42027 seen on-time (+5m), then 42056 arrives at +25m
+    ts_inc = {}
+    raw_early = "ZCZC 001\nSMIN90 VISR 090000\nAAXX 09004\n42027 32596 41504 10042 20018=\nNNNN\n"
+    collect_timestamps.collect_timestamps_from_stream(
+        raw_early,
+        cfgs,
+        ts_inc,
+        datetime(2026, 12, 9, 0, 5, 0, tzinfo=timezone.utc),
+        prev_updated_utc=None,
+    )
+    assert ts_inc["42027_2026-12-09_0000"]["verified_live"] is True
+
+    collect_timestamps.collect_timestamps_from_stream(
+        raw_00z,
+        cfgs,
+        ts_inc,
+        datetime(2026, 12, 9, 0, 25, 0, tzinfo=timezone.utc),
+        prev_updated_utc=datetime(2026, 12, 9, 0, 5, 0, tzinfo=timezone.utc),
+    )
+    assert ts_inc["42056_2026-12-09_0000"]["verified_live"] is True
+    assert ts_inc["42056_2026-12-09_0000"]["source"] == "github_actions_live"
+
+    # 3. Widget TimestampSyncManager must reject legacy/remote poisoned github_actions_live batch entries
+    #    even when verified_live=True is present (both >=3-station 00Z and 2-station 15Z batches)
+    monkeypatch.setattr(widget, "get_app_data_file", lambda name: str(tmp_path / name))
+    wb = widget.WidgetBackend()
+    wb.load_stations_config = lambda: [
+        {"id": "42027", "name": "Srinagar", "state": "J&K", "required_hours": ["0000", "1500"]},
+        {"id": "42056", "name": "Jammu", "state": "J&K", "required_hours": ["0000", "1500"]},
+        {"id": "42045", "name": "Banihal", "state": "J&K", "required_hours": ["0000"]},
+    ]
+    wb.sync_mgr.timestamps = {
+        "42027_2026-12-09_0000": {
+            "station_id": "42027", "date_utc": "2026-12-09", "hour": "0000",
+            "first_seen_utc": "2026-12-09T01:16:55+00:00", "delta_minutes": 76.9,
+            "verified_live": False, "source": "github_actions_snapshot",
+        },
+        "42056_2026-12-09_0000": {
+            "station_id": "42056", "date_utc": "2026-12-09", "hour": "0000",
+            "first_seen_utc": "2026-12-09T01:16:55+00:00", "delta_minutes": 76.9,
+            "verified_live": True, "source": "github_actions_live",
+        },
+        "42045_2026-12-09_0000": {
+            "station_id": "42045", "date_utc": "2026-12-09", "hour": "0000",
+            "first_seen_utc": "2026-12-09T01:16:55+00:00", "delta_minutes": 76.9,
+            "verified_live": True, "source": "github_actions_live",
+        },
+        # 2-station 1500 UTC batch (only 42027 & 42056 schedule 1500)
+        "42027_2026-12-09_1500": {
+            "station_id": "42027", "date_utc": "2026-12-09", "hour": "1500",
+            "first_seen_utc": "2026-12-09T15:43:40+00:00", "delta_minutes": 43.7,
+            "verified_live": False, "source": "github_actions_snapshot",
+        },
+        "42056_2026-12-09_1500": {
+            "station_id": "42056", "date_utc": "2026-12-09", "hour": "1500",
+            "first_seen_utc": "2026-12-09T15:43:40+00:00", "delta_minutes": 43.7,
+            "verified_live": True, "source": "github_actions_live",
+        },
+    }
+    assert wb.sync_mgr.is_verified_live_entry(wb.sync_mgr.timestamps["42056_2026-12-09_0000"]) is False
+    assert wb.sync_mgr.is_verified_live_entry(wb.sync_mgr.timestamps["42045_2026-12-09_0000"]) is False
+    assert wb.sync_mgr.is_verified_live_entry(wb.sync_mgr.timestamps["42056_2026-12-09_1500"]) is False
+
+    # Genuine late entry (when 42027 was seen earlier at +5m) stays verified
+    wb.sync_mgr.timestamps["42027_2026-12-09_0300"] = {
+        "station_id": "42027", "date_utc": "2026-12-09", "hour": "0300",
+        "first_seen_utc": "2026-12-09T03:05:00+00:00", "delta_minutes": 5.0,
+        "verified_live": True, "source": "github_actions_live",
+    }
+    wb.sync_mgr.timestamps["42056_2026-12-09_0300"] = {
+        "station_id": "42056", "date_utc": "2026-12-09", "hour": "0300",
+        "first_seen_utc": "2026-12-09T03:25:00+00:00", "delta_minutes": 25.0,
+        "verified_live": True, "source": "github_actions_live",
+    }
+    assert wb.sync_mgr.is_verified_live_entry(wb.sync_mgr.timestamps["42056_2026-12-09_0300"]) is True
+
+    raw_both = raw_00z + (
+        "ZCZC 002\nSIIN90 VISR 091500\nAAXX 09154\n"
+        "42027 32596 41504 10042 20018=\n"
+        "42056 32966 20000 10185 20120=\n"
+        "NNNN\n"
+    )
+    t_eval = datetime(2026, 12, 9, 16, 50, 0, tzinfo=timezone.utc)
+
+    class _FakeDT(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return t_eval
+
+    monkeypatch.setattr(widget, "datetime", _FakeDT)
+    with patch.object(wb.fetcher, "fetch_live_data", return_value=raw_both):
+        with patch.object(wb.sync_mgr, "fetch_remote", return_value=None):
+            res = wb.fetch_and_evaluate()
+
+    assert res["late_alerts"] == []
+    for st in res["stations"]:
+        assert st["overall_status"] == "ALL_NORMAL"
+        for sl in st["slots"]:
+            if sl["status"] != "NOT_SCHEDULED":
+                assert sl["status"] == "ON_TIME"

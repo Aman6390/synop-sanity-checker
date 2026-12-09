@@ -137,7 +137,7 @@ DEFAULT_POLLING_SETTINGS = {
     "early_exit_on_complete": True,  # drop to idle as soon as all stations report
 }
 
-APP_VERSION = "1.2.4"
+APP_VERSION = "1.2.5"
 GITHUB_REPO = "Aman6390/synop-sanity-checker"
 GITHUB_RELEASE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 SHARE_APP_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -386,17 +386,17 @@ class TimestampSyncManager:
             return False
         if entry.get("verified_live") is False:
             return False
-        if entry.get("verified_live") is True or entry.get("source") == "amss_live_transition":
-            return True
 
         source = str(entry.get("source") or "")
         if source in ("github_actions_snapshot", "amss_retroactive"):
             return False
+        if source == "amss_live_transition":
+            return True
 
         try:
             delta = float(entry.get("delta_minutes"))
         except (TypeError, ValueError):
-            return False
+            return entry.get("verified_live") is True and source != "github_actions_live"
 
         if source == "amss_live_seen":
             return delta <= 5.0
@@ -413,23 +413,41 @@ class TimestampSyncManager:
                     fs_dt = fs_dt.replace(tzinfo=timezone.utc)
             except ValueError:
                 return False
+            self_sid = str(entry.get("station_id") or "")
             same_batch = 0
+            total_for_slot = 0
+            has_snapshot_in_batch = False
+            saw_self = False
             with self._lock:
                 for other in self.timestamps.values():
                     if not isinstance(other, dict):
                         continue
                     if str(other.get("date_utc") or "") == date_u and str(other.get("hour") or "") == hr:
+                        total_for_slot += 1
+                        if self_sid and str(other.get("station_id") or "") == self_sid:
+                            saw_self = True
                         try:
                             o_dt = datetime.fromisoformat(str(other.get("first_seen_utc") or ""))
                             if o_dt.tzinfo is None:
                                 o_dt = o_dt.replace(tzinfo=timezone.utc)
                             if abs((o_dt - fs_dt).total_seconds()) <= 2.0:
                                 same_batch += 1
+                                o_src = str(other.get("source") or "")
+                                if o_src == "github_actions_snapshot" or other.get("verified_live") is False:
+                                    has_snapshot_in_batch = True
                         except ValueError:
                             continue
-            # If >=3 stations share the exact same >15m timestamp, it was a delayed batch cron run
-            return same_batch < 3
+            if not saw_self:
+                total_for_slot += 1
+                same_batch += 1
+            # Reject delayed batch cron runs (>15m) where >=3 stations share one timestamp,
+            # a snapshot sits in the same batch, or >=2 stations form the entire slot batch.
+            if has_snapshot_in_batch or same_batch >= 3 or (same_batch >= 2 and same_batch == total_for_slot):
+                return False
+            return True
 
+        if entry.get("verified_live") is True:
+            return True
         return delta <= 15.0
 
     def record_if_live(
@@ -762,7 +780,7 @@ class WidgetBackend:
             }
 
         if raw_text:
-            parsed = GTSParser.parse_bulletin_stream(raw_text)
+            parsed = GTSParser.parse_bulletin_stream(raw_text, ref_utc=now_utc)
             date_str = now_utc.strftime("%Y-%m-%d")
 
             # Sync remote shared timestamps & prune old >48h entries
@@ -819,7 +837,11 @@ class WidgetBackend:
                     slot_key = (st_id, live_date_str, h)
 
                     if not live_slot.get("received"):
-                        if source == "AMSS Delhi Live" and slot.get("status") in ("AWAITING", "PENDING_GRACE", "LATE_OVERDUE", "MISSING"):
+                        is_premidnight_next_00z = (h == "0000" and slot_dt.date() > now_utc.date())
+                        if source == "AMSS Delhi Live" and (
+                            is_premidnight_next_00z
+                            or slot.get("status") in ("AWAITING", "PENDING_GRACE", "LATE_OVERDUE", "MISSING")
+                        ):
                             self._observed_unreceived_slots.add(slot_key)
                         continue
 
@@ -4897,7 +4919,7 @@ WIDGET_HTML = """<!DOCTYPE html>
     <div class="setting-group">
       <div class="setting-label-row">
         <span>App Updates (OTA)</span>
-        <span class="setting-val-tag" id="appVersionTag">v1.2.4</span>
+        <span class="setting-val-tag" id="appVersionTag">v1.2.5</span>
       </div>
       <div id="updateStatusText" style="font-size: 0.62rem; color: var(--text-secondary);">
         Check GitHub Releases for the latest Windows build.

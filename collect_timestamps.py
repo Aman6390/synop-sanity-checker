@@ -59,6 +59,14 @@ def collect_timestamps_from_stream(
     changed = False
     added_count = 0
 
+    # Snapshot cycles already present BEFORE this run so a single delayed batch
+    # cannot self-verify stations #2..#N inside the same loop.
+    preexisting_slots = {
+        (str(v.get("date_utc") or ""), str(v.get("hour") or ""))
+        for v in timestamps.values()
+        if isinstance(v, dict)
+    }
+
     for st_cfg in stations_cfg:
         st_id = str(st_cfg["id"])
         st_synops = parsed.get("synops_by_station", {}).get(st_id, [])
@@ -86,8 +94,7 @@ def collect_timestamps_from_stream(
             date_str = slot_dt.strftime("%Y-%m-%d")
             key = f"{st_id}_{date_str}_{h}"
             if key not in timestamps:
-                slot_suffix = f"_{date_str}_{h}"
-                prior_slot_entries = any(k.endswith(slot_suffix) for k in timestamps)
+                prior_slot_entries = (date_str, h) in preexisting_slots
                 recent_prior_poll = (
                     prev_updated_utc is not None
                     and prev_updated_utc >= (slot_dt - timedelta(minutes=5))
