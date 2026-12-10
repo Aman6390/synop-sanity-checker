@@ -157,6 +157,7 @@ def _make_payload(
         "source": "Offline (Last Cached)" if is_offline else "AMSS Delhi Live",
         "app_version": "2.4.0",
         "share_url": "https://example.com/synop",
+        "last_fetch_iso": "2026-12-10T07:00:00+00:00",
         "window_status": {
             "is_expectation_window": is_expectation_window,
             "target_poll_seconds": 30 if is_expectation_window else 120,
@@ -244,6 +245,12 @@ def _open_widget_page(browser, initial_payload, viewport=(350, 470)):
         set_sound_enabled: async (v) => {{
           window.__mockState.calls.push(['set_sound_enabled', v]);
           return v;
+        }},
+        set_acknowledged_box_issues: async (raw) => {{
+          const parsed = JSON.parse(raw);
+          window.__mockState.payload.ui_settings.acknowledged_box_issues = parsed;
+          window.__mockState.calls.push(['set_acknowledged_box_issues', parsed]);
+          return JSON.stringify({{ success: true, acknowledged_box_issues: parsed }});
         }},
         get_share_info: async () => JSON.stringify({{ url: 'https://example.com', message: 'hi' }}),
         check_for_updates: async () => JSON.stringify({{ success: true, update_available: false, current_version: '2.4.0' }}),
@@ -507,6 +514,91 @@ def test_capsule_led_double_click_opens_station_drilldown(browser):
         assert not page.evaluate("document.body.classList.contains('compact-mode')")
         assert page.locator("#viewDrilldown").is_visible()
         assert page.locator("#ddStCode").inner_text() == "42182"
+        assert errors == []
+    finally:
+        context.close()
+
+
+def test_reset_station_box_colors_preserves_dot_streak_and_realerts_on_new_cycle(browser):
+    api = widget.WidgetAPI()
+    payload = _make_payload(scenario="late_and_wait", is_expectation_window=True)
+    context, page, errors = _open_widget_page(browser, payload, viewport=(api.width, api.full_height))
+    try:
+        box_late = page.locator(".station-box[data-station-id='42182']")
+        box_wait = page.locator(".station-box[data-station-id='42181']")
+        assert "box-late" in (box_late.get_attribute("class") or "")
+        assert "box-wait" in (box_wait.get_attribute("class") or "")
+        assert box_late.locator(".mini-slot.ms-late").count() == 1
+        assert page.locator("#btnResetColors").is_visible()
+
+        # Verify Reset button doesn't overlap legend counts in dark and light themes
+        for theme in ("dark", "light"):
+            page.evaluate("(t) => applyThemeUI(t, true)", theme)
+            hdr_check = page.evaluate(
+                """() => {
+                  const hdr = document.querySelector('.matrix-header').getBoundingClientRect();
+                  const btn = document.getElementById('btnResetColors').getBoundingClientRect();
+                  const leg = document.getElementById('legendCounts').getBoundingClientRect();
+                  return {
+                    noOverlap: btn.right <= leg.left + 1,
+                    insideHdr: btn.left >= hdr.left && leg.right <= hdr.right + 1,
+                    noScrollX: document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+                  };
+                }"""
+            )
+            assert hdr_check["noOverlap"]
+            assert hdr_check["insideHdr"]
+            assert hdr_check["noScrollX"]
+        page.evaluate("() => applyThemeUI('dark', true)")
+
+        # Click Reset Colors -> 42182 turns green, dot streak keeps .ms-late, 42181 stays waiting
+        page.locator("#btnResetColors").click()
+        assert "box-ok" in (box_late.get_attribute("class") or "")
+        assert "box-late" not in (box_late.get_attribute("class") or "")
+        assert box_late.locator(".mini-slot.ms-late").count() == 1
+        assert box_late.locator(".box-count").inner_text().strip() == "3/3"
+        assert "box-wait" in (box_wait.get_attribute("class") or "")
+        assert not page.locator("#btnResetColors").is_visible()
+        assert "11 OK" in page.locator("#legendCounts").inner_text()
+        assert "led-ok" in (page.locator("#capsuleLeds .capsule-led[data-station-id='42182']").get_attribute("class") or "")
+        assert page.evaluate("window.__mockState.calls.some(c => c[0] === 'set_acknowledged_box_issues')")
+
+        # Simulate a NEW cycle (0900: MISSING) later the same UTC day -> box & capsule must re-alert!
+        later_payload = _make_payload(scenario="late_and_wait", is_expectation_window=False)
+        later_payload["stations"][0]["slots"].append(
+            {
+                "hour": "0900",
+                "label": "09Z",
+                "status": "MISSING",
+                "severity": "red",
+                "badge_text": "MISSING",
+                "received": False,
+                "transmission_count": 0,
+                "duplicate_type": "NONE",
+                "duplicate_badge": "",
+                "delta_minutes": None,
+                "filing_time": "",
+                "first_seen_time": "",
+                "first_seen_delta": None,
+                "raw_synop": "",
+                "reports": [],
+            }
+        )
+        page.evaluate("(d) => renderData(d)", later_payload)
+        assert "box-missing" in (box_late.get_attribute("class") or "")
+        assert page.locator("#btnResetColors").is_visible()
+        assert "led-missing" in (page.locator("#capsuleLeds .capsule-led[data-station-id='42182']").get_attribute("class") or "")
+        assert "1 Miss" in page.locator("#miniStatusText").inner_text()
+
+        # Per-station reset inside Drilldown resets 42182 again while preserving dot streak
+        box_late.click()
+        assert page.locator("#viewDrilldown").is_visible()
+        assert page.locator("#btnResetStationColor").is_visible()
+        page.locator("#btnResetStationColor").click()
+        page.locator("#viewDrilldown .btn-back").click()
+        assert "box-ok" in (box_late.get_attribute("class") or "")
+        assert box_late.locator(".mini-slot.ms-late").count() == 1
+        assert box_late.locator(".mini-slot.ms-missing").count() == 1
         assert errors == []
     finally:
         context.close()

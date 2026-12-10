@@ -171,3 +171,32 @@ def test_resolve_target_position_clamping_and_legacy_migration(monkeypatch):
     x, y = widget.resolve_target_position(ui, is_compact=True, target_w=310, target_h=38)
     assert 0 <= x <= 1920 - 310
     assert 0 <= y <= 1080 - 38
+
+
+def test_acknowledged_box_issues_persistence_and_daily_rollover(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    monkeypatch.setattr(widget, "get_app_data_file", lambda name: str(tmp_path / name))
+    wb = widget.WidgetBackend()
+    monkeypatch.setattr(widget, "backend_instance", wb)
+    api = widget.WidgetAPI()
+
+    today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    res = json.loads(
+        api.set_acknowledged_box_issues(
+            json.dumps({"date_utc": today_utc, "keys": ["slot:42182:0600", "slot:42182:0600", "sanity:42189:TT_JUMP"]})
+        )
+    )
+    assert res["success"] is True
+    assert res["acknowledged_box_issues"]["date_utc"] == today_utc
+    assert res["acknowledged_box_issues"]["keys"] == ["sanity:42189:TT_JUMP", "slot:42182:0600"]
+
+    loaded = wb.load_ui_settings()
+    assert loaded["acknowledged_box_issues"]["date_utc"] == today_utc
+    assert "slot:42182:0600" in loaded["acknowledged_box_issues"]["keys"]
+
+    # Stale yesterday acknowledgments auto-clear on a new UTC day
+    wb.save_ui_settings({"acknowledged_box_issues": {"date_utc": "2020-01-01", "keys": ["slot:42182:0600"]}})
+    rolled = wb.load_ui_settings()
+    assert rolled["acknowledged_box_issues"]["date_utc"] == today_utc
+    assert rolled["acknowledged_box_issues"]["keys"] == []

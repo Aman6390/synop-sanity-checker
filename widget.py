@@ -137,7 +137,7 @@ DEFAULT_POLLING_SETTINGS = {
     "early_exit_on_complete": True,  # drop to idle as soon as all stations report
 }
 
-APP_VERSION = "1.3.2"
+APP_VERSION = "1.3.3"
 GITHUB_REPO = "Aman6390/synop-sanity-checker"
 GITHUB_RELEASE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 SHARE_APP_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -161,6 +161,7 @@ DEFAULT_UI_SETTINGS = {
     "window_y": None,
     "capsule_x": None,
     "capsule_y": None,
+    "acknowledged_box_issues": {"date_utc": "", "keys": []},
 }
 
 DEFAULT_SYNC_CONFIG = {
@@ -564,6 +565,15 @@ class WidgetBackend:
                         cfg.update(json.load(f))
                 except Exception as e:
                     logger.warning(f"Failed loading UI settings: {e}")
+            today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            ack = cfg.get("acknowledged_box_issues")
+            if isinstance(ack, dict) and str(ack.get("date_utc") or "") == today_utc and isinstance(ack.get("keys"), list):
+                cfg["acknowledged_box_issues"] = {
+                    "date_utc": today_utc,
+                    "keys": sorted({str(k) for k in ack["keys"] if isinstance(k, str) and k}),
+                }
+            else:
+                cfg["acknowledged_box_issues"] = {"date_utc": today_utc, "keys": []}
             return cfg
 
     def save_ui_settings(self, updates: Dict[str, Any]) -> Dict[str, Any]:
@@ -2701,6 +2711,23 @@ class WidgetAPI:
         backend_instance.save_ui_settings({"notify_new_synop": val})
         return val
 
+    def set_acknowledged_box_issues(self, payload_json: str) -> str:
+        """Persists acknowledged station box issue keys for the current UTC day."""
+        try:
+            parsed = json.loads(payload_json or "{}")
+            today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            req_date = str(parsed.get("date_utc") or "").strip() or today_utc
+            raw_keys = parsed.get("keys") if req_date == today_utc and isinstance(parsed.get("keys"), list) else []
+            cleaned = {
+                "date_utc": today_utc,
+                "keys": sorted({str(k) for k in raw_keys if isinstance(k, str) and k.strip()})[:500],
+            }
+            backend_instance.save_ui_settings({"acknowledged_box_issues": cleaned})
+            return json.dumps({"success": True, "acknowledged_box_issues": cleaned})
+        except Exception as e:
+            logger.error(f"Error saving acknowledged box issues: {e}")
+            return json.dumps({"success": False, "error": str(e)})
+
     def toggle_pin(self) -> bool:
         """Toggles always-on-top behavior asynchronously without blocking the UI thread."""
         self.is_pinned = not self.is_pinned
@@ -3406,6 +3433,13 @@ WIDGET_HTML = """<!DOCTYPE html>
     flex-shrink: 0;
   }
 
+  .matrix-title-group {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
   .legend-title {
     font-weight: 700;
     text-transform: uppercase;
@@ -3413,6 +3447,60 @@ WIDGET_HTML = """<!DOCTYPE html>
     color: #94A3B8;
     white-space: nowrap;
     flex-shrink: 0;
+  }
+
+  .btn-reset-colors {
+    display: none;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(255, 255, 255, 0.06);
+    color: #CBD5E1;
+    font-size: 0.52rem;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.12s var(--spring-easing);
+  }
+
+  .btn-reset-colors:hover {
+    background: rgba(16, 185, 129, 0.18);
+    border-color: rgba(16, 185, 129, 0.45);
+    color: #A7F3D0;
+  }
+
+  .btn-reset-colors:active {
+    transform: scale(0.95);
+  }
+
+  .btn-dd-reset {
+    display: none;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    height: 28px;
+    padding: 0 9px;
+    margin-left: 6px;
+    border-radius: 7px;
+    border: 1px solid rgba(16, 185, 129, 0.32);
+    background: rgba(16, 185, 129, 0.14);
+    color: #A7F3D0;
+    font-size: 0.65rem;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  }
+
+  .btn-dd-reset:hover {
+    background: rgba(16, 185, 129, 0.24);
+    border-color: rgba(16, 185, 129, 0.50);
+    color: #ECFDF5;
   }
 
   .legend-pills {
@@ -4831,6 +4919,25 @@ WIDGET_HTML = """<!DOCTYPE html>
     border-color: rgba(15, 23, 42, 0.18);
     color: #0F172A;
   }
+  body[data-theme="light"] .btn-reset-colors {
+    background: rgba(15, 23, 42, 0.06);
+    border-color: rgba(15, 23, 42, 0.14);
+    color: #334155;
+  }
+  body[data-theme="light"] .btn-reset-colors:hover {
+    background: rgba(16, 185, 129, 0.14);
+    border-color: rgba(16, 185, 129, 0.42);
+    color: #047857;
+  }
+  body[data-theme="light"] .btn-dd-reset {
+    background: rgba(16, 185, 129, 0.12);
+    border-color: rgba(16, 185, 129, 0.35);
+    color: #047857;
+  }
+  body[data-theme="light"] .btn-dd-reset:hover {
+    background: rgba(16, 185, 129, 0.20);
+    color: #065F46;
+  }
   body[data-theme="light"] .scan-pill.window-active {
     background: rgba(14, 165, 233, 0.13);
     border-color: rgba(2, 132, 199, 0.35);
@@ -5623,7 +5730,15 @@ WIDGET_HTML = """<!DOCTYPE html>
   <!-- 1. ZERO-SCROLL BOX GRID VIEW -->
   <div class="view-panel" id="viewMatrix">
     <div class="matrix-header">
-      <span class="legend-title">Stations (12)</span>
+      <div class="matrix-title-group">
+        <span class="legend-title">Stations (12)</span>
+        <button class="btn-reset-colors" id="btnResetColors" onclick="resetBoxColors()" title="Reset orange/red station box colors to OK (keeps dot streak)" aria-label="Reset station box colors">
+          <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="20 6 9 17 4 12"></polyline>
+          </svg>
+          <span>Reset</span>
+        </button>
+      </div>
       <div class="legend-pills" id="legendCounts">
         <span class="legend-item"><span class="legend-dot dot-ok"></span>OK</span>
         <span class="legend-item"><span class="legend-dot dot-early"></span>Early</span>
@@ -5661,6 +5776,9 @@ WIDGET_HTML = """<!DOCTYPE html>
           <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path>
         </svg>
         <span>Copy Latest AAXX</span>
+      </button>
+      <button class="btn-dd-reset" id="btnResetStationColor" onclick="resetBoxColors(activeDrilldownId)" title="Reset this station box color to OK (keeps dot streak)" aria-label="Reset station box color">
+        <span>Reset Color</span>
       </button>
       <button class="btn-refresh" title="Refresh Station" aria-label="Refresh Station" onclick="triggerRefresh()">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -6053,6 +6171,78 @@ WIDGET_HTML = """<!DOCTYPE html>
   let isInstallingUpdate = false;
   let shareAppUrl = 'https://github.com/Aman6390/synop-sanity-checker/releases/latest';
   let shareAppMessage = 'IMD SYNOP Monitor — Real-time WMO AAXX & SLA widget for Windows: ' + shareAppUrl;
+  let acknowledgedBoxDateUtc = '';
+  let acknowledgedBoxKeys = new Set();
+
+  function getCurrentUtcDateStr() {
+    if (lastData && typeof lastData.last_fetch_iso === 'string' && lastData.last_fetch_iso.length >= 10) {
+      return lastData.last_fetch_iso.slice(0, 10);
+    }
+    return new Date().toISOString().slice(0, 10);
+  }
+
+  function getSlotIssueKey(stationId, slot) {
+    if (!slot) return '';
+    if (slot.status === 'MISSING' || slot.status === 'LATE' || slot.status === 'VERY_LATE' || slot.status === 'LATE_OVERDUE') {
+      return `slot:${stationId}:${slot.hour}`;
+    }
+    if (slot.status === 'EARLY') {
+      return `early:${stationId}:${slot.hour}`;
+    }
+    return '';
+  }
+
+  function getSanityIssueKey(stationId, flag) {
+    if (!flag) return '';
+    return `sanity:${stationId}:${flag.code || ''}:${flag.header_timestamp || ''}:${flag.message || ''}`;
+  }
+
+  function collectActiveIssueKeysForStation(st) {
+    const keys = [];
+    if (!st || st.offline || isOfflineMode) return keys;
+    (st.slots || []).forEach(slot => {
+      const k = getSlotIssueKey(st.id, slot);
+      if (k && !acknowledgedBoxKeys.has(k)) keys.push(k);
+    });
+    (st.sanity_flags || []).forEach(flag => {
+      const k = getSanityIssueKey(st.id, flag);
+      if (k && !acknowledgedBoxKeys.has(k)) keys.push(k);
+    });
+    return keys;
+  }
+
+  async function resetBoxColors(stationId = null) {
+    if (!lastData || !lastData.stations) return;
+    const todayUtc = getCurrentUtcDateStr();
+    if (acknowledgedBoxDateUtc !== todayUtc) {
+      acknowledgedBoxDateUtc = todayUtc;
+      acknowledgedBoxKeys.clear();
+    }
+    let added = 0;
+    lastData.stations.forEach(st => {
+      if (stationId !== null && String(st.id) !== String(stationId)) return;
+      collectActiveIssueKeysForStation(st).forEach(k => {
+        if (!acknowledgedBoxKeys.has(k)) {
+          acknowledgedBoxKeys.add(k);
+          added++;
+        }
+      });
+    });
+    if (added === 0) return;
+
+    acknowledgeAlert();
+    if (window.pywebview && window.pywebview.api && window.pywebview.api.set_acknowledged_box_issues) {
+      try {
+        await window.pywebview.api.set_acknowledged_box_issues(
+          JSON.stringify({ date_utc: todayUtc, keys: Array.from(acknowledgedBoxKeys) })
+        );
+      } catch (e) {
+        console.warn('Could not persist box color reset:', e);
+      }
+    }
+    renderData(lastData);
+    showToast(stationId !== null ? 'Station box color reset (dot streak preserved).' : 'Station box colors reset (dot streak preserved).');
+  }
 
   function showToast(message, isError = false) {
     const el = document.getElementById('widgetToast');
@@ -6460,8 +6650,17 @@ WIDGET_HTML = """<!DOCTYPE html>
       if (tag) tag.innerText = enabled ? 'Enabled' : 'Disabled';
     }
 
-    // Hydrate Persistent UI Settings (Theme, Opacity, Sound, Pin, Compact)
+    // Hydrate Persistent UI Settings (Theme, Opacity, Sound, Pin, Compact, Box Resets)
     const ui = data.ui_settings || {};
+    const todayUtc = getCurrentUtcDateStr();
+    const ackObj = ui.acknowledged_box_issues;
+    if (ackObj && ackObj.date_utc === todayUtc && Array.isArray(ackObj.keys)) {
+      acknowledgedBoxDateUtc = todayUtc;
+      acknowledgedBoxKeys = new Set(ackObj.keys.map(String));
+    } else if (acknowledgedBoxDateUtc !== todayUtc) {
+      acknowledgedBoxDateUtc = todayUtc;
+      acknowledgedBoxKeys = new Set();
+    }
     if (!isSettingsOpen && ui.theme !== undefined) {
       applyThemeUI(ui.theme, true);
     }
@@ -6606,8 +6805,9 @@ WIDGET_HTML = """<!DOCTYPE html>
       }
     }
 
-    // Check Late Alerts (suppressed while offline so disconnected net never triggers fake late alerts)
-    const alerts = isOffline ? [] : (data.late_alerts || []);
+    // Check Late Alerts (suppressed while offline or acknowledged via Reset Colors)
+    const rawAlerts = isOffline ? [] : (data.late_alerts || []);
+    const alerts = rawAlerts.filter(a => !acknowledgedBoxKeys.has(`slot:${a.station_id}:${a.hour}`));
     const banner = document.getElementById('alertBanner');
     const bannerText = document.getElementById('alertBannerText');
     let urgentRinging = false;
@@ -6691,17 +6891,30 @@ WIDGET_HTML = """<!DOCTYPE html>
     data.stations.forEach(st => {
       const slots = st.slots || [];
       const sanityFlags = (!st.offline && !isOffline) ? (st.sanity_flags || []) : [];
-      const hasSanityFlag = sanityFlags.length > 0;
+      const activeSanityFlags = sanityFlags.filter(f => !acknowledgedBoxKeys.has(getSanityIssueKey(st.id, f)));
+      const hasSanityFlag = activeSanityFlags.length > 0;
       let onTimeCount = 0, earlyCount = 0, pendingCount = 0, lateCount = 0, missingCount = 0, expectedCount = 0;
+      let activeEarlyCount = 0, activeLateCount = 0, activeMissingCount = 0;
       let dotsHtml = '';
 
       slots.forEach(slot => {
         let dotCls = 'ms-awaiting';
+        const issueKey = getSlotIssueKey(st.id, slot);
+        const isAcked = Boolean(issueKey && acknowledgedBoxKeys.has(issueKey));
         if (slot.status === 'ON_TIME') { onTimeCount++; expectedCount++; dotCls = 'ms-on-time'; }
-        else if (slot.status === 'EARLY') { earlyCount++; expectedCount++; dotCls = 'ms-early'; }
+        else if (slot.status === 'EARLY') {
+          earlyCount++; expectedCount++; dotCls = 'ms-early';
+          if (!isAcked) activeEarlyCount++;
+        }
         else if (slot.status === 'PENDING_GRACE') { pendingCount++; expectedCount++; dotCls = isOffline ? 'ms-awaiting' : 'ms-pending'; }
-        else if (slot.status === 'LATE' || slot.status === 'VERY_LATE' || slot.status === 'LATE_OVERDUE') { lateCount++; expectedCount++; dotCls = 'ms-late'; }
-        else if (slot.status === 'MISSING') { missingCount++; expectedCount++; dotCls = 'ms-missing'; }
+        else if (slot.status === 'LATE' || slot.status === 'VERY_LATE' || slot.status === 'LATE_OVERDUE') {
+          lateCount++; expectedCount++; dotCls = 'ms-late';
+          if (!isAcked) activeLateCount++;
+        }
+        else if (slot.status === 'MISSING') {
+          missingCount++; expectedCount++; dotCls = 'ms-missing';
+          if (!isAcked) activeMissingCount++;
+        }
         else if (slot.status === 'NOT_SCHEDULED') { dotCls = 'ms-not-scheduled'; }
 
         const hrLabel = escHtml((slot.hour || '').slice(0, 2));
@@ -6722,19 +6935,19 @@ WIDGET_HTML = """<!DOCTYPE html>
         tagCls = 'tag-offline';
         tagText = 'OFFLINE';
         offlineStations++;
-      } else if (missingCount > 0) {
+      } else if (activeMissingCount > 0) {
         boxCls = 'box-missing';
         ledCls = 'led-missing';
-        ledLabel = `${missingCount} Missing`;
+        ledLabel = `${activeMissingCount} Missing`;
         tagCls = 'tag-missing';
-        tagText = `${missingCount} MISS`;
+        tagText = `${activeMissingCount} MISS`;
         missingStations++;
-      } else if (lateCount > 0) {
+      } else if (activeLateCount > 0) {
         boxCls = 'box-late';
         ledCls = 'led-late';
-        ledLabel = `${lateCount} Late`;
+        ledLabel = `${activeLateCount} Late`;
         tagCls = 'tag-late';
-        tagText = `${lateCount} LATE`;
+        tagText = `${activeLateCount} LATE`;
         lateStations++;
       } else if (pendingCount > 0 && !isOffline) {
         boxCls = 'box-wait';
@@ -6746,15 +6959,15 @@ WIDGET_HTML = """<!DOCTYPE html>
       } else if (hasSanityFlag) {
         boxCls = 'box-sanity';
         ledCls = 'led-sanity';
-        ledLabel = sanityFlags.length > 1 ? `${sanityFlags.length} Typos` : 'Typo';
+        ledLabel = activeSanityFlags.length > 1 ? `${activeSanityFlags.length} Typos` : 'Typo';
         tagCls = 'tag-sanity';
-        tagText = sanityFlags.length > 1 ? `${ICON_WARN_10}<span>${sanityFlags.length} TYPO</span>` : `${ICON_WARN_10}<span>TYPO</span>`;
-      } else if (earlyCount > 0 && onTimeCount === 0) {
+        tagText = activeSanityFlags.length > 1 ? `${ICON_WARN_10}<span>${activeSanityFlags.length} TYPO</span>` : `${ICON_WARN_10}<span>TYPO</span>`;
+      } else if (activeEarlyCount > 0 && onTimeCount === 0) {
         boxCls = 'box-early';
         ledCls = 'led-early';
-        ledLabel = `${earlyCount} Early`;
+        ledLabel = `${activeEarlyCount} Early`;
         tagCls = 'tag-early';
-        tagText = `${earlyCount} EARLY`;
+        tagText = `${activeEarlyCount} EARLY`;
         earlyStations++;
       } else {
         okStations++;
@@ -6765,7 +6978,7 @@ WIDGET_HTML = """<!DOCTYPE html>
 
       const receivedTotal = onTimeCount + earlyCount + lateCount;
       const countText = st.offline ? '--' : (expectedCount > 0 ? `${receivedTotal}/${expectedCount}` : '0/0');
-      const sanityMsg = hasSanityFlag ? sanityFlags.map(f => f.message).join(' | ') : '';
+      const sanityMsg = hasSanityFlag ? activeSanityFlags.map(f => f.message).join(' | ') : '';
       const boxTitle = hasSanityFlag
         ? `${st.name} (${st.id}) - [Typo] ${sanityMsg}`
         : `${st.name} (${st.id}) - Click for details`;
@@ -6813,6 +7026,12 @@ WIDGET_HTML = """<!DOCTYPE html>
         if (missingStations > 0 || !hasIssueTags) legendParts.push(`<span class="legend-item"><span class="legend-dot dot-missing"></span>${missingStations} Miss</span>`);
         legendEl.innerHTML = legendParts.join('');
       }
+    }
+
+    const resetBtn = document.getElementById('btnResetColors');
+    if (resetBtn) {
+      const hasStickyColors = !isOffline && (missingStations > 0 || lateStations > 0 || sanityStations > 0 || earlyStations > 0);
+      resetBtn.style.display = hasStickyColors ? 'inline-flex' : 'none';
     }
 
     // Update Mini-Widget Capsule Bar (shown when minimized)
@@ -6938,6 +7157,10 @@ WIDGET_HTML = """<!DOCTYPE html>
 
     document.getElementById('ddStCode').innerText = st.id;
     document.getElementById('ddStName').innerText = st.name;
+    const ddResetBtn = document.getElementById('btnResetStationColor');
+    if (ddResetBtn) {
+      ddResetBtn.style.display = collectActiveIssueKeysForStation(st).length > 0 ? 'inline-flex' : 'none';
+    }
 
     const badgeEl = document.getElementById('ddStBadge');
     if (missingCount > 0) {
