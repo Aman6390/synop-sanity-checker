@@ -413,3 +413,50 @@ def test_compact_capsule_stays_in_taskbar_and_above_tray(monkeypatch):
     widget._window_closing.clear()
 
 
+def test_ota_timeout_fallback_and_clean_error_message(tmp_path, monkeypatch):
+    import requests as req_mod
+
+    monkeypatch.setattr(widget, "get_app_data_file", lambda name: str(tmp_path / name))
+    mgr = widget.UpdateManager()
+
+    class _FakeRedirectResp:
+        status_code = 302
+        headers = {"Location": "https://github.com/Aman6390/synop-sanity-checker/releases/tag/v9.9.9"}
+        def close(self):
+            pass
+
+    class _FakeShaResp:
+        status_code = 200
+        headers = {}
+        def iter_content(self, chunk_size=65536):
+            yield f"{'c' * 64}  IMD-SYNOP-Widget.exe".encode("utf-8")
+        def close(self):
+            pass
+
+    # 1. If api.github.com times out twice, fallback to github.com/releases/latest succeeds
+    with patch(
+        "widget.requests.get",
+        side_effect=[
+            req_mod.exceptions.ConnectTimeout("HTTPSConnectionPool(host='api.github.com'): timed out"),
+            req_mod.exceptions.ConnectTimeout("HTTPSConnectionPool(host='api.github.com'): timed out"),
+            _FakeRedirectResp(),
+            _FakeShaResp(),
+        ],
+    ):
+        res_ok = mgr.check_for_updates(force=True)
+    assert res_ok["success"] is True
+    assert res_ok["tag_name"] == "v9.9.9"
+    assert res_ok["expected_sha256"] == "c" * 64
+
+    # 2. If both api.github.com and redirect fallback fail, error message is concise and free of raw urllib3 dumps
+    with patch(
+        "widget.requests.get",
+        side_effect=req_mod.exceptions.ConnectTimeout("HTTPSConnectionPool(host='api.github.com', port=443) at 0x1234"),
+    ):
+        res_err = mgr.check_for_updates(force=True)
+    assert res_err["success"] is False
+    assert "HTTPSConnectionPool" not in res_err["error"]
+    assert "0x" not in res_err["error"]
+    assert "timed out" in res_err["error"].lower()
+
+

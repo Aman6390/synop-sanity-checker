@@ -137,7 +137,7 @@ DEFAULT_POLLING_SETTINGS = {
     "early_exit_on_complete": True,  # drop to idle as soon as all stations report
 }
 
-APP_VERSION = "1.3.3"
+APP_VERSION = "1.3.4"
 GITHUB_REPO = "Aman6390/synop-sanity-checker"
 GITHUB_RELEASE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 SHARE_APP_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -1190,7 +1190,7 @@ class UpdateManager:
             resp = requests.get(
                 SHARE_APP_URL,
                 headers={"User-Agent": f"IMD-SYNOP-Widget/{APP_VERSION}"},
-                timeout=6,
+                timeout=10,
                 allow_redirects=False,
             )
             try:
@@ -1275,14 +1275,31 @@ class UpdateManager:
             if cached_etag and isinstance(cached_res, dict) and cached_res.get("current_version") == APP_VERSION:
                 headers["If-None-Match"] = cached_etag
 
-            try:
-                resp = requests.get(
-                    GITHUB_RELEASE_API_URL,
-                    headers=headers,
-                    timeout=6,
-                    stream=True,
-                )
-            except Exception as e:
+            resp = None
+            last_req_err: Optional[Exception] = None
+            for _attempt in range(2):
+                try:
+                    resp = requests.get(
+                        GITHUB_RELEASE_API_URL,
+                        headers=headers,
+                        timeout=(10, 12),
+                        stream=True,
+                    )
+                    last_req_err = None
+                    break
+                except Exception as e:
+                    last_req_err = e
+
+            if resp is None:
+                fallback_res = self._check_via_release_redirect(now_utc)
+                if fallback_res is not None:
+                    return fallback_res
+                if isinstance(last_req_err, requests.exceptions.Timeout):
+                    err_msg = "Update server timed out. Check your internet connection and click Check Now to retry."
+                elif isinstance(last_req_err, requests.exceptions.ConnectionError):
+                    err_msg = "Could not reach GitHub update server. Check your internet connection and retry."
+                else:
+                    err_msg = f"Could not reach update server ({type(last_req_err).__name__})."
                 return {
                     "success": False,
                     "status": "error",
@@ -1290,7 +1307,7 @@ class UpdateManager:
                     "update_available": False,
                     "is_frozen": bool(getattr(sys, "frozen", False)),
                     "release_url": SHARE_APP_URL,
-                    "error": f"Could not reach update server: {e}",
+                    "error": err_msg,
                 }
 
             new_etag = ""
