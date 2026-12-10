@@ -132,6 +132,46 @@ def collect_timestamps_from_stream(
     return changed, added_count
 
 
+def _parse_utc_iso(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+def _should_record_empty_poll_heartbeat(
+    now_utc: datetime,
+    timestamps: Dict[str, Dict[str, Any]],
+    prev_poll_dt: datetime | None,
+) -> bool:
+    """
+    Returns True when polling inside an active synoptic window (-5m..+35m) with zero
+    arrivals recorded yet for that slot, so a later arrival knows a live poll ran.
+    """
+    for h in SYNOPTIC_HOURS:
+        slot_dt = resolve_slot_datetime(now_utc, h)
+        delta_mins = (now_utc - slot_dt).total_seconds() / 60.0
+        if -5.0 <= delta_mins <= 35.0:
+            date_str = slot_dt.strftime("%Y-%m-%d")
+            has_slot = any(
+                isinstance(v, dict)
+                and str(v.get("date_utc") or "") == date_str
+                and str(v.get("hour") or "") == h
+                for v in timestamps.values()
+            )
+            if has_slot:
+                return False
+            if prev_poll_dt is None:
+                return True
+            return (now_utc - prev_poll_dt).total_seconds() >= 8 * 60
+    return False
+
+
 def main() -> int:
     now_utc = datetime.now(timezone.utc)
     stations_cfg = load_json(CONFIG_PATH, {"stations": []}).get("stations", [])
@@ -149,33 +189,39 @@ def main() -> int:
         logger.warning(f"AMSS live fetch failed: {e}")
         return 0  # Do not fail workflow on transient AMSS outage
 
-    prev_updated_dt = None
-    if isinstance(shared.get("updated_utc"), str) and shared.get("updated_utc"):
-        try:
-            prev_updated_dt = datetime.fromisoformat(shared["updated_utc"])
-            if prev_updated_dt.tzinfo is None:
-                prev_updated_dt = prev_updated_dt.replace(tzinfo=timezone.utc)
-        except ValueError:
-            prev_updated_dt = None
+    prev_candidates = [
+        dt
+        for dt in (
+            _parse_utc_iso(shared.get("last_poll_utc")),
+            _parse_utc_iso(shared.get("updated_utc")),
+        )
+        if dt is not None
+    ]
+    prev_poll_dt = max(prev_candidates) if prev_candidates else None
 
     changed, added_count = collect_timestamps_from_stream(
         raw_text,
         stations_cfg,
         timestamps,
         now_utc,
-        prev_updated_utc=prev_updated_dt,
+        prev_updated_utc=prev_poll_dt,
     )
 
-    if changed:
+    record_heartbeat = (not changed) and _should_record_empty_poll_heartbeat(now_utc, timestamps, prev_poll_dt)
+    if changed or record_heartbeat:
         payload = {
             "schema_version": 1,
-            "updated_utc": now_utc.isoformat(),
+            "updated_utc": now_utc.isoformat() if changed else (shared.get("updated_utc") or now_utc.isoformat()),
+            "last_poll_utc": now_utc.isoformat(),
             "station_timestamps": dict(sorted(timestamps.items())),
         }
         with open(OUTPUT_PATH, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
             f.write("\n")
-        logger.info(f"Updated shared_timestamps.json (+{added_count} new, total {len(timestamps)}).")
+        if changed:
+            logger.info(f"Updated shared_timestamps.json (+{added_count} new, total {len(timestamps)}).")
+        else:
+            logger.info(f"Recorded active-window poll heartbeat in shared_timestamps.json (total cached: {len(timestamps)}).")
     else:
         logger.info(f"No new SYNOP arrivals to record (total cached: {len(timestamps)}).")
 

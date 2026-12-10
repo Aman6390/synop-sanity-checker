@@ -314,3 +314,56 @@ def test_delayed_batch_cron_at_0000_does_not_self_verify_remaining_stations(tmp_
         for sl in st["slots"]:
             if sl["status"] != "NOT_SCHEDULED":
                 assert sl["status"] == "ON_TIME"
+
+
+def test_empty_window_poll_heartbeat_verifies_late_arrival(tmp_path, monkeypatch):
+    import json
+    from unittest.mock import patch
+
+    cfg_path = tmp_path / "stations_config.json"
+    out_path = tmp_path / "shared_timestamps.json"
+    cfg_path.write_text(
+        json.dumps({"stations": [{"id": "42027", "name": "Srinagar", "required_hours": ["0600"]}]}),
+        encoding="utf-8",
+    )
+    out_path.write_text(
+        json.dumps({"schema_version": 1, "updated_utc": "2026-12-10T03:10:00+00:00", "station_timestamps": {}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(collect_timestamps, "CONFIG_PATH", str(cfg_path))
+    monkeypatch.setattr(collect_timestamps, "OUTPUT_PATH", str(out_path))
+
+    # 1. Poll at 06:08 UTC when zero stations have reported yet -> writes last_poll_utc heartbeat
+    t_empty = datetime(2026, 12, 10, 6, 8, 0, tzinfo=timezone.utc)
+
+    class _FakeDT1(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return t_empty
+
+    monkeypatch.setattr(collect_timestamps, "datetime", _FakeDT1)
+    with patch.object(collect_timestamps.AMSSFetcher, "fetch_live_data", return_value=""):
+        assert collect_timestamps.main() == 0
+
+    saved1 = json.loads(out_path.read_text(encoding="utf-8"))
+    assert saved1["last_poll_utc"] == t_empty.isoformat()
+    assert saved1["station_timestamps"] == {}
+
+    # 2. First arrival lands at 06:22 UTC (+22m late) -> verified_live=True thanks to last_poll_utc heartbeat
+    t_late = datetime(2026, 12, 10, 6, 22, 0, tzinfo=timezone.utc)
+
+    class _FakeDT2(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return t_late
+
+    raw_late = "ZCZC 001\nSMIN90 VISR 100600\nAAXX 10064\n42027 32596 41504 10042 20018=\nNNNN\n"
+    monkeypatch.setattr(collect_timestamps, "datetime", _FakeDT2)
+    with patch.object(collect_timestamps.AMSSFetcher, "fetch_live_data", return_value=raw_late):
+        assert collect_timestamps.main() == 0
+
+    saved2 = json.loads(out_path.read_text(encoding="utf-8"))
+    entry = saved2["station_timestamps"]["42027_2026-12-10_0600"]
+    assert entry["verified_live"] is True
+    assert entry["source"] == "github_actions_live"
+    assert entry["delta_minutes"] == 22.0
