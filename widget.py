@@ -137,7 +137,7 @@ DEFAULT_POLLING_SETTINGS = {
     "early_exit_on_complete": True,  # drop to idle as soon as all stations report
 }
 
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.3.2"
 GITHUB_REPO = "Aman6390/synop-sanity-checker"
 GITHUB_RELEASE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 SHARE_APP_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
