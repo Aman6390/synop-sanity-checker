@@ -137,7 +137,7 @@ DEFAULT_POLLING_SETTINGS = {
     "early_exit_on_complete": True,  # drop to idle as soon as all stations report
 }
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 GITHUB_REPO = "Aman6390/synop-sanity-checker"
 GITHUB_RELEASE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 SHARE_APP_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -2537,7 +2537,7 @@ class WidgetAPI:
         self.full_height: int = 470
         self.compact_height: int = 38
         self.width: int = 350
-        self.compact_width: int = 326
+        self.compact_width: int = 310
 
     def get_data(self) -> str:
         """Called by Javascript on initialization and periodic refresh."""
@@ -4460,30 +4460,14 @@ WIDGET_HTML = """<!DOCTYPE html>
   }
 
   .capsule-cycle {
-    font-size: 0.62rem;
-    font-weight: 700;
-    font-variant-numeric: tabular-nums;
-    padding: 2px 5px;
-    border-radius: 5px;
-    background: rgba(255, 255, 255, 0.08);
-    border: 1px solid rgba(255, 255, 255, 0.10);
-    color: rgba(248, 250, 252, 0.86);
-    letter-spacing: 0.01em;
-    line-height: 1.1;
-    white-space: nowrap;
+    display: none;
   }
 
-  .mini-wait .capsule-cycle {
-    background: rgba(56, 189, 248, 0.16);
-    border-color: rgba(56, 189, 248, 0.35);
-    color: #7DD3FC;
-  }
-
-  .capsule-utc {
+  .capsule-ist {
     font-size: 0.67rem;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
-    color: rgba(248, 250, 252, 0.68);
+    color: rgba(248, 250, 252, 0.72);
     white-space: nowrap;
     letter-spacing: -0.01em;
     line-height: 1.1;
@@ -5027,20 +5011,10 @@ WIDGET_HTML = """<!DOCTYPE html>
   body[data-theme="light"] .btn-capsule-expand:hover { background: rgba(15, 23, 42, 0.08); color: #0F172A; }
   body[data-theme="light"] .mini-status-bar.has-update .btn-capsule-expand::after { border-color: #FFFFFF; }
   body[data-theme="light"] .capsule-ratio { color: rgba(15, 23, 42, 0.65); }
-  body[data-theme="light"] .capsule-utc { color: rgba(15, 23, 42, 0.72); }
+  body[data-theme="light"] .capsule-ist { color: rgba(15, 23, 42, 0.74); }
   body[data-theme="light"] .capsule-divider { background: rgba(15, 23, 42, 0.14); }
   body[data-theme="light"] .capsule-comp-track,
   body[data-theme="light"] .capsule-scan-track { stroke: rgba(15, 23, 42, 0.12); }
-  body[data-theme="light"] .capsule-cycle {
-    background: rgba(15, 23, 42, 0.06);
-    border-color: rgba(15, 23, 42, 0.12);
-    color: #0F172A;
-  }
-  body[data-theme="light"] .mini-wait .capsule-cycle {
-    background: rgba(2, 132, 199, 0.12);
-    border-color: rgba(2, 132, 199, 0.30);
-    color: #0369A1;
-  }
   body[data-theme="light"] .capsule-scan-arc { stroke: rgba(2, 132, 199, 0.85); }
   body[data-theme="light"] .widget-toast {
     background: rgba(255, 255, 255, 0.96);
@@ -5478,8 +5452,8 @@ WIDGET_HTML = """<!DOCTYPE html>
     <div class="capsule-leds" id="capsuleLeds" aria-label="Station Status Indicators"></div>
     <span class="capsule-divider" aria-hidden="true"></span>
     <div class="capsule-right">
-      <span class="capsule-cycle" id="capsuleCycle">--Z</span>
-      <span class="capsule-utc" id="capsuleUtc">--:--Z</span>
+      <span class="capsule-cycle" id="capsuleCycle" aria-hidden="true">--Z</span>
+      <span class="capsule-ist" id="capsuleIst">--:-- IST</span>
       <span class="capsule-meta" id="capsuleMeta">--</span>
       <span class="capsule-expand-wrap">
         <svg class="capsule-scan-ring" viewBox="0 0 24 24" aria-hidden="true">
@@ -6075,21 +6049,16 @@ WIDGET_HTML = """<!DOCTYPE html>
     if (clockUtcEl) {
       clockUtcEl.innerHTML = `<span class="clock-hhmm">${utcHours}:${utcMins}</span><span class="clock-ss">:${utcSecs} UTC</span>`;
     }
-    const capUtcEl = document.getElementById('capsuleUtc');
-    if (capUtcEl) {
-      capUtcEl.innerText = `${utcHours}:${utcMins}Z`;
-    }
-    const capCycleEl = document.getElementById('capsuleCycle');
-    if (capCycleEl && (!lastData || !lastData.window_status || !lastData.window_status.cycle)) {
-      const slotHr = String(Math.floor(now.getUTCHours() / 3) * 3).padStart(2, '0');
-      capCycleEl.innerText = `${slotHr}Z`;
-    }
 
     const istTime = new Date(now.getTime() + (5.5 * 60 * 60 * 1000));
     const istHours = String(istTime.getUTCHours()).padStart(2, '0');
     const istMins = String(istTime.getUTCMinutes()).padStart(2, '0');
     const istSecs = String(istTime.getUTCSeconds()).padStart(2, '0');
     document.getElementById('clockIst').innerText = `${istHours}:${istMins}:${istSecs} IST`;
+    const capIstEl = document.getElementById('capsuleIst');
+    if (capIstEl) {
+      capIstEl.innerText = `${istHours}:${istMins} IST`;
+    }
 
     // Scan countdown using absolute nextScanEpochMs so sleep/resume wakes immediately on schedule
     if (hasHydratedTimer) {

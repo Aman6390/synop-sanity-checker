@@ -73,8 +73,8 @@ def test_widget_api_toggle_compact_preserves_separate_positions(monkeypatch):
     assert api.is_compact is False
     assert api.width == 350
     assert api.full_height == 470
-    assert api.compact_width >= 300
-    assert api.compact_height >= 36
+    assert api.compact_width == 310
+    assert api.compact_height == 38
 
     # Enter compact capsule mode
     assert api.toggle_compact() is True

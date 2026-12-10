@@ -358,8 +358,10 @@ def test_compact_capsule_modes_and_layout_no_clipping(browser, scenario, expecte
               const ratio = document.getElementById('capsuleRatio').getBoundingClientRect();
               const ledsWrap = document.getElementById('capsuleLeds').getBoundingClientRect();
               const leds = Array.from(document.querySelectorAll('#capsuleLeds .capsule-led'));
-              const cycle = document.getElementById('capsuleCycle').getBoundingClientRect();
-              const utc = document.getElementById('capsuleUtc').getBoundingClientRect();
+              const cycleEl = document.getElementById('capsuleCycle');
+              const cycleVisible = cycleEl ? getComputedStyle(cycleEl).display !== 'none' : false;
+              const istEl = document.getElementById('capsuleIst');
+              const ist = istEl.getBoundingClientRect();
               const btn = document.querySelector('.btn-capsule-expand').getBoundingClientRect();
               const scanArc = document.querySelector('.capsule-scan-arc');
               const ringStyle = getComputedStyle(ring);
@@ -371,13 +373,12 @@ def test_compact_capsule_modes_and_layout_no_clipping(browser, scenario, expecte
                 ringInsideBar: ringRect.left >= bar.left && ringRect.top >= bar.top && ringRect.bottom <= bar.bottom,
                 noOverlapRingLabel: ringRect.right <= label.left + 1,
                 noOverlapRatioLeds: ratio.right <= ledsWrap.left + 1,
-                noOverlapLedsCycle: ledsWrap.right <= cycle.left + 1,
-                noOverlapCycleUtc: cycle.right <= utc.left + 1,
-                noOverlapUtcBtn: utc.right <= btn.left + 1,
+                noOverlapLedsIst: ledsWrap.right <= ist.left + 1,
+                noOverlapIstBtn: ist.right <= btn.left + 1,
                 labelWidth: label.width,
                 ratioText: document.getElementById('capsuleRatio').innerText.trim(),
-                cycleText: document.getElementById('capsuleCycle').innerText.trim(),
-                utcText: document.getElementById('capsuleUtc').innerText.trim(),
+                cycleVisible,
+                istText: istEl.innerText.trim(),
                 ledCount: leds.length,
                 ledClasses: leds.map(el => el.className),
                 ringAnimName: ringStyle.animationName,
@@ -392,13 +393,19 @@ def test_compact_capsule_modes_and_layout_no_clipping(browser, scenario, expecte
         assert metrics["ringInsideBar"]
         assert metrics["noOverlapRingLabel"]
         assert metrics["noOverlapRatioLeds"]
-        assert metrics["noOverlapLedsCycle"]
-        assert metrics["noOverlapCycleUtc"]
-        assert metrics["noOverlapUtcBtn"]
+        assert metrics["noOverlapLedsIst"]
+        assert metrics["noOverlapIstBtn"]
         assert metrics["labelWidth"] > 20
         assert metrics["ledCount"] == 12
-        assert metrics["cycleText"] == "06Z"
-        assert metrics["utcText"].endswith("Z") and ":" in metrics["utcText"]
+        assert not metrics["cycleVisible"]
+        expected_ist_prefix = page.evaluate(
+            """() => {
+              const now = new Date();
+              const ist = new Date(now.getTime() + 5.5 * 3600 * 1000);
+              return String(ist.getUTCHours()).padStart(2, '0') + ':' + String(ist.getUTCMinutes()).padStart(2, '0') + ' IST';
+            }"""
+        )
+        assert metrics["istText"] == expected_ist_prefix
         assert metrics["hasScanArc"]
 
         if scenario == "all_ok":
