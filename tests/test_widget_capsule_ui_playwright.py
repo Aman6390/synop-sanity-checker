@@ -262,15 +262,49 @@ def _open_widget_page(browser, initial_payload, viewport=(350, 470)):
 
 
 def test_full_grid_drilldown_settings_and_themes_regression(browser):
+    api = widget.WidgetAPI()
     payload = _make_payload(scenario="all_ok")
-    context, page, errors = _open_widget_page(browser, payload, viewport=(350, 470))
+    context, page, errors = _open_widget_page(browser, payload, viewport=(api.width, api.full_height))
     try:
-        # 1. Full 12-station grid + clocks + no horizontal overflow
+        # 1. Full 12-station grid + clocks + no horizontal/vertical overflow
         assert page.locator(".station-box").count() == 12
         assert "12 OK" in page.locator("#legendCounts").inner_text()
         assert "UTC" in page.locator("#clockUtc").inner_text()
         assert "IST" in page.locator("#clockIst").inner_text()
         assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+        assert page.evaluate("document.documentElement.scrollHeight <= document.documentElement.clientHeight")
+
+        # 1b. Matrix footer & Open Dashboard removed; Refresh button sits right next to scan pill
+        assert page.locator("#viewMatrix .widget-footer").count() == 0
+        assert page.locator("button[onclick*='openDashboard']").count() == 0
+        clock_layout = page.evaluate(
+            """() => {
+              const clkRight = document.querySelector('.clock-right');
+              const utc = document.getElementById('clockUtc').getBoundingClientRect();
+              const ist = document.getElementById('clockIst').getBoundingClientRect();
+              const pill = document.querySelector('.scan-pill').getBoundingClientRect();
+              const btn = document.getElementById('btnRefresh');
+              const btnRect = btn.getBoundingClientRect();
+              const sec = document.querySelector('.clock-section').getBoundingClientRect();
+              return {
+                inClockRight: Boolean(clkRight && clkRight.contains(btn)),
+                noOverlapUtcIst: utc.right <= ist.left + 1,
+                noOverlapIstPill: ist.right <= pill.left + 1,
+                noOverlapPillRefresh: pill.right <= btnRect.left + 1,
+                sameRow: Math.abs((pill.top + pill.height / 2) - (btnRect.top + btnRect.height / 2)) < 4,
+                insideClockSection: btnRect.right <= sec.right + 1 && btnRect.left >= sec.left,
+              };
+            }"""
+        )
+        assert clock_layout["inClockRight"]
+        assert clock_layout["noOverlapUtcIst"]
+        assert clock_layout["noOverlapIstPill"]
+        assert clock_layout["noOverlapPillRefresh"]
+        assert clock_layout["sameRow"]
+        assert clock_layout["insideClockSection"]
+
+        page.locator("#btnRefresh").click()
+        assert page.evaluate("window.__mockState.calls.some(c => c[0] === 'refresh_now')")
 
         # 2. Drilldown open and Escape close
         page.locator(".station-box[data-station-id='42182']").click()
@@ -282,9 +316,20 @@ def test_full_grid_drilldown_settings_and_themes_regression(browser):
         assert page.locator("#viewMatrix").is_visible()
         assert not page.locator("#viewDrilldown").is_visible()
 
-        # 3. Settings open & theme switch across dark / light / glass / minimal
+        # 3. Settings open, Share moved into Settings, & theme switch across dark / light / glass / minimal
         page.locator("#btnSettings").click()
         assert page.locator("#viewSettings").is_visible()
+        assert page.evaluate("document.getElementById('viewSettings').contains(document.getElementById('btnShare'))")
+        assert page.locator("#btnShare").is_visible()
+        share_layout = page.evaluate(
+            """() => {
+              const share = document.getElementById('btnShare').getBoundingClientRect();
+              const done = document.querySelector('#viewSettings .btn-done').getBoundingClientRect();
+              return { noOverlap: share.right <= done.left + 1 };
+            }"""
+        )
+        assert share_layout["noOverlap"]
+
         for theme in ("light", "glass", "minimal", "dark"):
             page.locator(f".btn-theme-opt[data-theme-opt='{theme}']").click()
             assert page.evaluate("document.body.getAttribute('data-theme')") == theme
@@ -437,7 +482,7 @@ def test_compact_capsule_modes_and_layout_no_clipping(browser, scenario, expecte
             assert not page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
 
         # Expand button returns cleanly to full grid
-        page.set_viewport_size({"width": 350, "height": 470})
+        page.set_viewport_size({"width": api.width, "height": api.full_height})
         page.locator(".btn-capsule-expand").click()
         assert not page.evaluate("document.body.classList.contains('compact-mode')")
         assert page.locator("#viewMatrix").is_visible()
@@ -458,7 +503,7 @@ def test_capsule_led_double_click_opens_station_drilldown(browser):
         led = page.locator("#capsuleLeds .capsule-led[data-station-id='42182']")
         assert "led-late" in (led.get_attribute("class") or "")
         led.dblclick()
-        page.set_viewport_size({"width": 350, "height": 470})
+        page.set_viewport_size({"width": api.width, "height": api.full_height})
         assert not page.evaluate("document.body.classList.contains('compact-mode')")
         assert page.locator("#viewDrilldown").is_visible()
         assert page.locator("#ddStCode").inner_text() == "42182"

@@ -2534,7 +2534,7 @@ class WidgetAPI:
         ui = backend_instance.load_ui_settings()
         self.is_pinned: bool = bool(ui.get("is_pinned", True))
         self.is_compact: bool = bool(ui.get("is_compact", False))
-        self.full_height: int = 470
+        self.full_height: int = 432
         self.compact_height: int = 38
         self.width: int = 350
         self.compact_width: int = 310
@@ -3065,17 +3065,19 @@ WIDGET_HTML = """<!DOCTYPE html>
     background: rgba(255, 255, 255, 0.02);
     border-bottom: 1px solid rgba(255, 255, 255, 0.06);
     display: flex;
-    align-items: baseline;
+    align-items: center;
     justify-content: space-between;
+    gap: 6px;
   }
 
   .clock-utc {
     font-family: "SF Mono", Monaco, "Cascadia Code", Consolas, monospace;
-    font-size: 1.02rem;
+    font-size: 0.96rem;
     font-weight: 700;
     color: #F8FAFC;
     letter-spacing: -0.02em;
     font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
 
   .clock-utc .clock-hhmm {
@@ -3093,18 +3095,20 @@ WIDGET_HTML = """<!DOCTYPE html>
   .clock-right {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 5px;
+    flex-shrink: 0;
   }
 
   .clock-ist {
-    font-size: 0.70rem;
+    font-size: 0.68rem;
     font-weight: 600;
     color: var(--text-secondary);
     font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
 
   .scan-pill {
-    font-size: 0.60rem;
+    font-size: 0.59rem;
     font-family: "SF Mono", Monaco, "Cascadia Code", Consolas, monospace;
     font-variant-numeric: tabular-nums;
     color: var(--text-secondary);
@@ -3116,7 +3120,37 @@ WIDGET_HTML = """<!DOCTYPE html>
     align-items: center;
     gap: 4px;
     cursor: default;
+    white-space: nowrap;
     transition: border-color 0.2s ease, background 0.2s ease, color 0.2s ease;
+  }
+
+  .btn-scan-refresh {
+    width: 20px;
+    height: 20px;
+    border-radius: 5px;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.15s var(--spring-easing);
+  }
+
+  .btn-scan-refresh:hover {
+    background: rgba(255, 255, 255, 0.13);
+    border-color: rgba(255, 255, 255, 0.20);
+    color: #FFFFFF;
+  }
+
+  .btn-scan-refresh:active {
+    transform: scale(0.93);
+  }
+
+  .btn-scan-refresh.rotating svg {
+    animation: spin 0.8s linear infinite;
   }
 
   .scan-pill.window-active {
@@ -4063,6 +4097,32 @@ WIDGET_HTML = """<!DOCTYPE html>
     margin: 4px 2px 5px 2px;
   }
 
+  .settings-top-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .btn-settings-share {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 22px;
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: #CBD5E1;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  }
+
+  .btn-settings-share:hover {
+    background: rgba(255, 255, 255, 0.14);
+    border-color: rgba(255, 255, 255, 0.20);
+    color: #FFFFFF;
+  }
+
   .btn-done {
     display: inline-flex;
     align-items: center;
@@ -4760,10 +4820,16 @@ WIDGET_HTML = """<!DOCTYPE html>
     background: rgba(15, 23, 42, 0.03);
     border-bottom-color: rgba(15, 23, 42, 0.08);
   }
-  body[data-theme="light"] .scan-pill {
+  body[data-theme="light"] .scan-pill,
+  body[data-theme="light"] .btn-scan-refresh {
     background: rgba(15, 23, 42, 0.05);
     border-color: rgba(15, 23, 42, 0.10);
     color: #334155;
+  }
+  body[data-theme="light"] .btn-scan-refresh:hover {
+    background: rgba(15, 23, 42, 0.11);
+    border-color: rgba(15, 23, 42, 0.18);
+    color: #0F172A;
   }
   body[data-theme="light"] .scan-pill.window-active {
     background: rgba(14, 165, 233, 0.13);
@@ -4855,6 +4921,7 @@ WIDGET_HTML = """<!DOCTYPE html>
   body[data-theme="light"] .btn-dashboard,
   body[data-theme="light"] .btn-refresh,
   body[data-theme="light"] .btn-back,
+  body[data-theme="light"] .btn-settings-share,
   body[data-theme="light"] .btn-done {
     background: #FFFFFF;
     border-color: rgba(15, 23, 42, 0.12);
@@ -4864,6 +4931,7 @@ WIDGET_HTML = """<!DOCTYPE html>
   body[data-theme="light"] .btn-dashboard:hover,
   body[data-theme="light"] .btn-refresh:hover,
   body[data-theme="light"] .btn-back:hover,
+  body[data-theme="light"] .btn-settings-share:hover,
   body[data-theme="light"] .btn-done:hover {
     background: #F1F5F9;
     border-color: rgba(15, 23, 42, 0.20);
@@ -5052,10 +5120,16 @@ WIDGET_HTML = """<!DOCTYPE html>
     background: rgba(255, 255, 255, 0.035);
     border-bottom-color: rgba(255, 255, 255, 0.11);
   }
-  body[data-theme="glass"] .scan-pill {
+  body[data-theme="glass"] .scan-pill,
+  body[data-theme="glass"] .btn-scan-refresh {
     background: rgba(255, 255, 255, 0.10);
     border-color: rgba(255, 255, 255, 0.18);
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  }
+  body[data-theme="glass"] .btn-scan-refresh:hover {
+    background: rgba(255, 255, 255, 0.18);
+    border-color: rgba(255, 255, 255, 0.28);
+    color: #FFFFFF;
   }
   body[data-theme="glass"] .station-box {
     backdrop-filter: blur(12px) saturate(160%);
@@ -5103,6 +5177,7 @@ WIDGET_HTML = """<!DOCTYPE html>
   body[data-theme="glass"] .btn-dashboard,
   body[data-theme="glass"] .btn-refresh,
   body[data-theme="glass"] .btn-back,
+  body[data-theme="glass"] .btn-settings-share,
   body[data-theme="glass"] .btn-done {
     background: rgba(255, 255, 255, 0.11);
     border-color: rgba(255, 255, 255, 0.20);
@@ -5111,6 +5186,7 @@ WIDGET_HTML = """<!DOCTYPE html>
   body[data-theme="glass"] .btn-dashboard:hover,
   body[data-theme="glass"] .btn-refresh:hover,
   body[data-theme="glass"] .btn-back:hover,
+  body[data-theme="glass"] .btn-settings-share:hover,
   body[data-theme="glass"] .btn-done:hover {
     background: rgba(255, 255, 255, 0.18);
     border-color: rgba(255, 255, 255, 0.30);
@@ -5432,6 +5508,14 @@ WIDGET_HTML = """<!DOCTYPE html>
         <span class="active-poll-spinner" id="activePollSpinner" title="Synop Expectation Period Active"></span>
         <span id="scanCountdown">Scan: 1m</span>
       </span>
+      <button class="btn-scan-refresh" id="btnRefresh" title="Refresh Now" aria-label="Refresh Now" onclick="triggerRefresh()">
+        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path>
+          <path d="M21 3v5h-5"></path>
+          <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"></path>
+          <path d="M8 16H3v5"></path>
+        </svg>
+      </button>
     </div>
   </div>
 
@@ -5553,33 +5637,6 @@ WIDGET_HTML = """<!DOCTYPE html>
         <span>Ingesting bulletins...</span>
       </div>
     </div>
-    <div class="widget-footer">
-      <button class="btn-dashboard" onclick="openDashboard()">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
-          <polyline points="15 3 21 3 21 9"></polyline>
-          <line x1="10" y1="14" x2="21" y2="3"></line>
-        </svg>
-        <span>Open Dashboard</span>
-      </button>
-      <button class="btn-refresh" id="btnShare" title="Share with Friends" aria-label="Share with Friends" onclick="shareWithFriends()">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-          <circle cx="18" cy="5" r="3"></circle>
-          <circle cx="6" cy="12" r="3"></circle>
-          <circle cx="18" cy="19" r="3"></circle>
-          <line x1="8.59" y1="13.51" x2="15.42" y2="17.49"></line>
-          <line x1="15.41" y1="6.51" x2="8.59" y2="10.49"></line>
-        </svg>
-      </button>
-      <button class="btn-refresh" id="btnRefresh" title="Refresh Now" aria-label="Refresh Now" onclick="triggerRefresh()">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path>
-          <path d="M21 3v5h-5"></path>
-          <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"></path>
-          <path d="M8 16H3v5"></path>
-        </svg>
-      </button>
-    </div>
   </div>
 
   <!-- 2. STATION DRILL-DOWN VIEW (All Relevant Information + Reverse Chronological Feed) -->
@@ -5626,10 +5683,21 @@ WIDGET_HTML = """<!DOCTYPE html>
         </svg>
         <span>Widget Preferences</span>
       </span>
-      <button class="btn-done" onclick="closeSettings()">
-        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
-        <span>Done</span>
-      </button>
+      <div class="settings-top-actions">
+        <button class="btn-settings-share" id="btnShare" title="Share with Friends" aria-label="Share with Friends" onclick="shareWithFriends()">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="18" cy="5" r="3"></circle>
+            <circle cx="6" cy="12" r="3"></circle>
+            <circle cx="18" cy="19" r="3"></circle>
+            <line x1="8.59" y1="13.51" x2="15.42" y2="17.49"></line>
+            <line x1="15.41" y1="6.51" x2="8.59" y2="10.49"></line>
+          </svg>
+        </button>
+        <button class="btn-done" onclick="closeSettings()">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
+          <span>Done</span>
+        </button>
+      </div>
     </div>
 
     <div class="settings-scroll" id="settingsScroll">
@@ -7244,23 +7312,6 @@ WIDGET_HTML = """<!DOCTYPE html>
       if (btn) {
         btn.classList.toggle('compact-active', isCompact);
         btn.title = isCompact ? 'Expand Full Grid' : 'Minimize to Status Mini-Widget';
-      }
-    }
-  }
-
-  async function openDashboard() {
-    if (window.pywebview && window.pywebview.api) {
-      try {
-        const raw = await window.pywebview.api.open_dashboard();
-        if (raw && typeof raw === 'string' && raw.startsWith('{')) {
-          const res = JSON.parse(raw);
-          if (res.success === false) {
-            showToast(res.error || 'Could not open Web Dashboard.', true);
-          }
-        }
-      } catch (e) {
-        console.error('openDashboard error:', e);
-        showToast('Could not open Web Dashboard.', true);
       }
     }
   }

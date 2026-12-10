@@ -72,7 +72,7 @@ def test_widget_api_toggle_compact_preserves_separate_positions(monkeypatch):
     api = widget.WidgetAPI()
     assert api.is_compact is False
     assert api.width == 350
-    assert api.full_height == 470
+    assert api.full_height == 432
     assert api.compact_width == 310
     assert api.compact_height == 38
 
