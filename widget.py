@@ -137,7 +137,7 @@ DEFAULT_POLLING_SETTINGS = {
     "early_exit_on_complete": True,  # drop to idle as soon as all stations report
 }
 
-APP_VERSION = "1.2.9"
+APP_VERSION = "1.3.0"
 GITHUB_REPO = "Aman6390/synop-sanity-checker"
 GITHUB_RELEASE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 SHARE_APP_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -2535,9 +2535,9 @@ class WidgetAPI:
         self.is_pinned: bool = bool(ui.get("is_pinned", True))
         self.is_compact: bool = bool(ui.get("is_compact", False))
         self.full_height: int = 470
-        self.compact_height: int = 34
+        self.compact_height: int = 38
         self.width: int = 350
-        self.compact_width: int = 122
+        self.compact_width: int = 326
 
     def get_data(self) -> str:
         """Called by Javascript on initialization and periodic refresh."""
@@ -4304,21 +4304,22 @@ WIDGET_HTML = """<!DOCTYPE html>
     color: #ECFDF5;
   }
 
-  /* Compact Floating Capsule Mini-Widget (Matches Desktop Speed Meter Pill Size) */
+  /* Compact Floating Capsule Mini-Widget (Hybrid B+D: Completion Ring + 12 Micro-LEDs + Cycle/UTC + Scan Ring) */
   .mini-status-bar {
     display: none;
     align-items: center;
     justify-content: space-between;
     width: 100%;
     height: 100%;
-    padding: 0 6px 0 10px;
+    padding: 0 7px 0 9px;
     border-radius: 9999px;
     cursor: grab;
-    font-size: 0.78rem;
+    font-size: 0.74rem;
     font-weight: 600;
-    gap: 5px;
+    gap: 7px;
     transition: background 0.2s ease, border-color 0.2s ease;
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    overflow: hidden;
   }
 
   .capsule-left {
@@ -4326,11 +4327,62 @@ WIDGET_HTML = """<!DOCTYPE html>
     align-items: center;
     gap: 6px;
     min-width: 0;
+    flex-shrink: 0;
   }
 
+  .capsule-ring-wrap {
+    position: relative;
+    width: 20px;
+    height: 20px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .capsule-comp-ring {
+    width: 20px;
+    height: 20px;
+    transform: rotate(-90deg);
+    transform-origin: 50% 50%;
+  }
+
+  @keyframes capsuleRingSpin {
+    from { transform: rotate(-90deg); }
+    to { transform: rotate(270deg); }
+  }
+
+  /* Rotate ring ONLY when actively waiting for incoming SYNOPs */
+  .mini-status-bar.mini-wait .capsule-comp-ring {
+    animation: capsuleRingSpin 1.45s linear infinite;
+  }
+
+  .capsule-comp-track {
+    fill: none;
+    stroke: rgba(255, 255, 255, 0.12);
+    stroke-width: 2.2;
+  }
+
+  .capsule-comp-arc {
+    fill: none;
+    stroke: #10B981;
+    stroke-width: 2.2;
+    stroke-linecap: round;
+    transition: stroke-dashoffset 0.35s ease, stroke 0.25s ease;
+  }
+
+  .mini-ok .capsule-comp-arc { stroke: #10B981; }
+  .mini-wait .capsule-comp-arc { stroke: #38BDF8; }
+  .mini-early .capsule-comp-arc { stroke: #EAB308; }
+  .mini-sanity .capsule-comp-arc { stroke: #F59E0B; }
+  .mini-late .capsule-comp-arc { stroke: #F97316; }
+  .mini-missing .capsule-comp-arc { stroke: #EF4444; }
+  .mini-offline .capsule-comp-arc { stroke: #94A3B8; }
+
   .capsule-dot {
-    width: 7px;
-    height: 7px;
+    position: absolute;
+    width: 6px;
+    height: 6px;
     border-radius: 50%;
     flex-shrink: 0;
   }
@@ -4351,10 +4403,55 @@ WIDGET_HTML = """<!DOCTYPE html>
     line-height: 1.1;
   }
 
+  .capsule-ratio {
+    font-size: 0.67rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: rgba(248, 250, 252, 0.60);
+    white-space: nowrap;
+    line-height: 1.1;
+  }
+
+  .capsule-divider {
+    width: 1px;
+    height: 15px;
+    background: rgba(255, 255, 255, 0.12);
+    flex-shrink: 0;
+  }
+
+  .capsule-leds {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 2.5px;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .capsule-led {
+    width: 3px;
+    height: 12px;
+    border-radius: 999px;
+    transition: background 0.25s ease, box-shadow 0.25s ease, transform 0.15s ease;
+    cursor: pointer;
+  }
+
+  .capsule-led:hover {
+    transform: scaleY(1.18);
+  }
+
+  .capsule-led.led-ok { background: #10B981; box-shadow: 0 0 4px rgba(16, 185, 129, 0.45); }
+  .capsule-led.led-wait { background: #38BDF8; box-shadow: 0 0 5px rgba(56, 189, 248, 0.72); animation: waitDotPulse 1.5s ease-in-out infinite; }
+  .capsule-led.led-early { background: #EAB308; box-shadow: 0 0 4px rgba(234, 179, 8, 0.55); }
+  .capsule-led.led-sanity { background: #F59E0B; box-shadow: 0 0 4px rgba(245, 158, 11, 0.60); }
+  .capsule-led.led-late { background: #F97316; box-shadow: 0 0 5px rgba(249, 115, 22, 0.65); }
+  .capsule-led.led-missing { background: #EF4444; box-shadow: 0 0 5px rgba(239, 68, 68, 0.75); animation: livePulse 1.2s infinite; }
+  .capsule-led.led-offline { background: rgba(148, 163, 184, 0.45); box-shadow: none; }
+
   .capsule-right {
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 5px;
     flex-shrink: 0;
   }
 
@@ -4362,18 +4459,86 @@ WIDGET_HTML = """<!DOCTYPE html>
     display: none;
   }
 
+  .capsule-cycle {
+    font-size: 0.62rem;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    padding: 2px 5px;
+    border-radius: 5px;
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    color: rgba(248, 250, 252, 0.86);
+    letter-spacing: 0.01em;
+    line-height: 1.1;
+    white-space: nowrap;
+  }
+
+  .mini-wait .capsule-cycle {
+    background: rgba(56, 189, 248, 0.16);
+    border-color: rgba(56, 189, 248, 0.35);
+    color: #7DD3FC;
+  }
+
+  .capsule-utc {
+    font-size: 0.67rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: rgba(248, 250, 252, 0.68);
+    white-space: nowrap;
+    letter-spacing: -0.01em;
+    line-height: 1.1;
+  }
+
+  .capsule-expand-wrap {
+    position: relative;
+    width: 24px;
+    height: 24px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .capsule-scan-ring {
+    position: absolute;
+    inset: 0;
+    width: 24px;
+    height: 24px;
+    transform: rotate(-90deg);
+    pointer-events: none;
+  }
+
+  .capsule-scan-track {
+    fill: none;
+    stroke: rgba(255, 255, 255, 0.10);
+    stroke-width: 1.8;
+  }
+
+  .capsule-scan-arc {
+    fill: none;
+    stroke: rgba(56, 189, 248, 0.82);
+    stroke-width: 1.8;
+    stroke-linecap: round;
+    transition: stroke-dashoffset 0.35s linear, stroke 0.25s ease;
+  }
+
+  .mini-offline .capsule-scan-arc {
+    stroke: rgba(148, 163, 184, 0.55);
+  }
+
   .btn-capsule-expand {
-    width: 21px;
-    height: 21px;
+    width: 20px;
+    height: 20px;
     border-radius: 50%;
     border: 1px solid transparent;
     background: transparent;
-    color: rgba(255, 255, 255, 0.68);
+    color: rgba(255, 255, 255, 0.72);
     display: flex;
     align-items: center;
     justify-content: center;
     cursor: pointer;
     position: relative;
+    z-index: 1;
     transition: transform 0.15s var(--spring-easing), background 0.15s ease, color 0.15s ease;
   }
 
@@ -4444,7 +4609,10 @@ WIDGET_HTML = """<!DOCTYPE html>
     .ms-pending,
     .dot-wait,
     .mini-status-bar.mini-wait,
-    .mini-wait .capsule-dot {
+    .mini-wait .capsule-dot,
+    .mini-status-bar.mini-wait .capsule-comp-ring,
+    .capsule-led.led-wait,
+    .capsule-led.led-missing {
       animation: none !important;
     }
   }
@@ -4858,6 +5026,22 @@ WIDGET_HTML = """<!DOCTYPE html>
   body[data-theme="light"] .btn-capsule-expand { color: #475569; }
   body[data-theme="light"] .btn-capsule-expand:hover { background: rgba(15, 23, 42, 0.08); color: #0F172A; }
   body[data-theme="light"] .mini-status-bar.has-update .btn-capsule-expand::after { border-color: #FFFFFF; }
+  body[data-theme="light"] .capsule-ratio { color: rgba(15, 23, 42, 0.65); }
+  body[data-theme="light"] .capsule-utc { color: rgba(15, 23, 42, 0.72); }
+  body[data-theme="light"] .capsule-divider { background: rgba(15, 23, 42, 0.14); }
+  body[data-theme="light"] .capsule-comp-track,
+  body[data-theme="light"] .capsule-scan-track { stroke: rgba(15, 23, 42, 0.12); }
+  body[data-theme="light"] .capsule-cycle {
+    background: rgba(15, 23, 42, 0.06);
+    border-color: rgba(15, 23, 42, 0.12);
+    color: #0F172A;
+  }
+  body[data-theme="light"] .mini-wait .capsule-cycle {
+    background: rgba(2, 132, 199, 0.12);
+    border-color: rgba(2, 132, 199, 0.30);
+    color: #0369A1;
+  }
+  body[data-theme="light"] .capsule-scan-arc { stroke: rgba(2, 132, 199, 0.85); }
   body[data-theme="light"] .widget-toast {
     background: rgba(255, 255, 255, 0.96);
     border-color: rgba(15, 23, 42, 0.14);
@@ -5187,8 +5371,11 @@ WIDGET_HTML = """<!DOCTYPE html>
     box-shadow: none !important;
     animation: none !important;
   }
-  body[data-theme="minimal"] .mini-status-bar .capsule-dot {
+  body[data-theme="minimal"] .mini-status-bar .capsule-dot,
+  body[data-theme="minimal"] .mini-status-bar .capsule-led {
     box-shadow: none !important;
+  }
+  body[data-theme="minimal"] .mini-status-bar .capsule-dot {
     animation: none !important;
   }
 </style>
@@ -5277,19 +5464,37 @@ WIDGET_HTML = """<!DOCTYPE html>
   <!-- Capsule Mini-Widget (visible when minimized to compact capsule mode) -->
   <div class="mini-status-bar mini-ok" id="miniStatusBar" onmousedown="startWindowDrag(event)" ondblclick="toggleCompact()" title="Drag to move · Double-click or click expand">
     <div class="capsule-left">
-      <span class="capsule-dot"></span>
-      <span class="capsule-label" id="miniStatusText">All OK</span>
-    </div>
-    <div class="capsule-right">
-      <span class="capsule-meta" id="capsuleMeta">--</span>
-      <button class="btn-capsule-expand" onclick="event.stopPropagation(); toggleCompact();" title="Expand Full Grid" aria-label="Expand Full Grid">
-        <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <polyline points="15 3 21 3 21 9"></polyline>
-          <polyline points="9 21 3 21 3 15"></polyline>
-          <line x1="21" y1="3" x2="14" y2="10"></line>
-          <line x1="3" y1="21" x2="10" y2="14"></line>
+      <span class="capsule-ring-wrap">
+        <svg class="capsule-comp-ring" viewBox="0 0 20 20" aria-hidden="true">
+          <circle class="capsule-comp-track" cx="10" cy="10" r="8"></circle>
+          <circle class="capsule-comp-arc" id="capsuleCompArc" cx="10" cy="10" r="8" stroke-dasharray="50.265" stroke-dashoffset="0"></circle>
         </svg>
-      </button>
+        <span class="capsule-dot"></span>
+      </span>
+      <span class="capsule-label" id="miniStatusText">All OK</span>
+      <span class="capsule-ratio" id="capsuleRatio">--/--</span>
+    </div>
+    <span class="capsule-divider" aria-hidden="true"></span>
+    <div class="capsule-leds" id="capsuleLeds" aria-label="Station Status Indicators"></div>
+    <span class="capsule-divider" aria-hidden="true"></span>
+    <div class="capsule-right">
+      <span class="capsule-cycle" id="capsuleCycle">--Z</span>
+      <span class="capsule-utc" id="capsuleUtc">--:--Z</span>
+      <span class="capsule-meta" id="capsuleMeta">--</span>
+      <span class="capsule-expand-wrap">
+        <svg class="capsule-scan-ring" viewBox="0 0 24 24" aria-hidden="true">
+          <circle class="capsule-scan-track" cx="12" cy="12" r="10"></circle>
+          <circle class="capsule-scan-arc" id="capsuleScanArc" cx="12" cy="12" r="10" stroke-dasharray="62.832" stroke-dashoffset="0"></circle>
+        </svg>
+        <button class="btn-capsule-expand" id="btnCapsuleExpand" onclick="event.stopPropagation(); toggleCompact();" title="Expand Full Grid" aria-label="Expand Full Grid">
+          <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="15 3 21 3 21 9"></polyline>
+            <polyline points="9 21 3 21 3 15"></polyline>
+            <line x1="21" y1="3" x2="14" y2="10"></line>
+            <line x1="3" y1="21" x2="10" y2="14"></line>
+          </svg>
+        </button>
+      </span>
     </div>
   </div>
 
@@ -5843,6 +6048,19 @@ WIDGET_HTML = """<!DOCTYPE html>
       const shortTime = mins > 0 ? `${mins}m` : `${secs}s`;
       capMeta.innerText = isOfflineMode ? `Off ${shortTime}` : shortTime;
     }
+    const scanArc = document.getElementById('capsuleScanArc');
+    if (scanArc) {
+      const circ = 62.832;
+      const total = Math.max(1, currentScanSecs || 60);
+      const frac = Math.max(0.04, Math.min(1, remainingSecs / total));
+      scanArc.setAttribute('stroke-dasharray', String(circ));
+      scanArc.setAttribute('stroke-dashoffset', ((1 - frac) * circ).toFixed(2));
+    }
+    const expandBtn = document.getElementById('btnCapsuleExpand');
+    if (expandBtn) {
+      const prefix = isOfflineMode ? 'Retry' : 'Next scan';
+      expandBtn.title = `Expand Full Grid · ${prefix} in ${timeStr}`;
+    }
   }
 
   // --------------------------------------------------------------------------
@@ -5856,6 +6074,15 @@ WIDGET_HTML = """<!DOCTYPE html>
     const clockUtcEl = document.getElementById('clockUtc');
     if (clockUtcEl) {
       clockUtcEl.innerHTML = `<span class="clock-hhmm">${utcHours}:${utcMins}</span><span class="clock-ss">:${utcSecs} UTC</span>`;
+    }
+    const capUtcEl = document.getElementById('capsuleUtc');
+    if (capUtcEl) {
+      capUtcEl.innerText = `${utcHours}:${utcMins}Z`;
+    }
+    const capCycleEl = document.getElementById('capsuleCycle');
+    if (capCycleEl && (!lastData || !lastData.window_status || !lastData.window_status.cycle)) {
+      const slotHr = String(Math.floor(now.getUTCHours() / 3) * 3).padStart(2, '0');
+      capCycleEl.innerText = `${slotHr}Z`;
     }
 
     const istTime = new Date(now.getTime() + (5.5 * 60 * 60 * 1000));
@@ -6420,8 +6647,9 @@ WIDGET_HTML = """<!DOCTYPE html>
       return;
     }
 
-    let okStations = 0, earlyStations = 0, pendingStations = 0, lateStations = 0, missingStations = 0, sanityStations = 0;
+    let okStations = 0, earlyStations = 0, pendingStations = 0, lateStations = 0, missingStations = 0, sanityStations = 0, offlineStations = 0;
     let boxesHtml = '';
+    let ledsHtml = '';
 
     data.stations.forEach(st => {
       const slots = st.slots || [];
@@ -6444,41 +6672,59 @@ WIDGET_HTML = """<!DOCTYPE html>
       });
 
       let boxCls = 'box-ok';
+      let ledCls = 'led-ok';
+      let ledLabel = 'OK';
       let tagCls = 'tag-ok';
       let tagText = 'OK';
       if (hasSanityFlag) sanityStations++;
 
       if (st.offline) {
         boxCls = 'box-offline';
+        ledCls = 'led-offline';
+        ledLabel = 'Offline';
         tagCls = 'tag-offline';
         tagText = 'OFFLINE';
+        offlineStations++;
       } else if (missingCount > 0) {
         boxCls = 'box-missing';
+        ledCls = 'led-missing';
+        ledLabel = `${missingCount} Missing`;
         tagCls = 'tag-missing';
         tagText = `${missingCount} MISS`;
         missingStations++;
       } else if (lateCount > 0) {
         boxCls = 'box-late';
+        ledCls = 'led-late';
+        ledLabel = `${lateCount} Late`;
         tagCls = 'tag-late';
         tagText = `${lateCount} LATE`;
         lateStations++;
       } else if (pendingCount > 0 && !isOffline) {
         boxCls = 'box-wait';
+        ledCls = 'led-wait';
+        ledLabel = `${pendingCount} Waiting`;
         tagCls = 'tag-wait';
         tagText = '<span class="tag-wait-dot"></span>WAIT';
         pendingStations++;
       } else if (hasSanityFlag) {
         boxCls = 'box-sanity';
+        ledCls = 'led-sanity';
+        ledLabel = sanityFlags.length > 1 ? `${sanityFlags.length} Typos` : 'Typo';
         tagCls = 'tag-sanity';
         tagText = sanityFlags.length > 1 ? `${ICON_WARN_10}<span>${sanityFlags.length} TYPO</span>` : `${ICON_WARN_10}<span>TYPO</span>`;
       } else if (earlyCount > 0 && onTimeCount === 0) {
         boxCls = 'box-early';
+        ledCls = 'led-early';
+        ledLabel = `${earlyCount} Early`;
         tagCls = 'tag-early';
         tagText = `${earlyCount} EARLY`;
         earlyStations++;
       } else {
         okStations++;
       }
+
+      const ledTitle = `${st.name} (${st.id}): ${ledLabel} · Double-click to inspect`;
+      ledsHtml += `<span class="capsule-led ${ledCls}" data-station-id="${escHtml(st.id)}" title="${escHtml(ledTitle)}"></span>`;
 
       const receivedTotal = onTimeCount + earlyCount + lateCount;
       const countText = st.offline ? '--' : (expectedCount > 0 ? `${receivedTotal}/${expectedCount}` : '0/0');
@@ -6535,29 +6781,72 @@ WIDGET_HTML = """<!DOCTYPE html>
     // Update Mini-Widget Capsule Bar (shown when minimized)
     const miniBar = document.getElementById('miniStatusBar');
     const miniText = document.getElementById('miniStatusText');
+    const capRatio = document.getElementById('capsuleRatio');
+    const capLeds = document.getElementById('capsuleLeds');
+    const capCycle = document.getElementById('capsuleCycle');
+    const capArc = document.getElementById('capsuleCompArc');
+    const totalStationsCount = (data.stations || []).length;
+    const healthyStationsCount = Math.max(0, totalStationsCount - (missingStations + lateStations + pendingStations + offlineStations));
+
+    if (capLeds) {
+      capLeds.innerHTML = ledsHtml;
+    }
+    if (capRatio) {
+      capRatio.innerText = isOffline && offlineStations === totalStationsCount
+        ? `--/${totalStationsCount}`
+        : `${healthyStationsCount}/${totalStationsCount}`;
+    }
+    if (capCycle) {
+      const ws = data.window_status || {};
+      const cycleRaw = String(ws.cycle || '').trim();
+      if (/^[0-9]{2}Z$/i.test(cycleRaw)) {
+        capCycle.innerText = cycleRaw.toUpperCase();
+      } else {
+        const now = new Date();
+        const slotHr = String(Math.floor(now.getUTCHours() / 3) * 3).padStart(2, '0');
+        capCycle.innerText = `${slotHr}Z`;
+      }
+    }
     if (miniBar && miniText) {
       miniBar.classList.remove('mini-ok', 'mini-wait', 'mini-sanity', 'mini-early', 'mini-late', 'mini-missing', 'mini-offline');
+      let stateCls = 'mini-ok';
       if (isOffline) {
-        miniBar.classList.add('mini-offline');
+        stateCls = 'mini-offline';
         miniText.innerText = 'Offline';
       } else if (missingStations > 0) {
-        miniBar.classList.add('mini-missing');
+        stateCls = 'mini-missing';
         miniText.innerText = `${missingStations} Miss`;
       } else if (lateStations > 0) {
-        miniBar.classList.add('mini-late');
+        stateCls = 'mini-late';
         miniText.innerText = `${lateStations} Late`;
       } else if (pendingStations > 0) {
-        miniBar.classList.add('mini-wait');
+        stateCls = 'mini-wait';
         miniText.innerText = `${pendingStations} Wait`;
       } else if (sanityStations > 0) {
-        miniBar.classList.add('mini-sanity');
+        stateCls = 'mini-sanity';
         miniText.innerText = `${sanityStations} Typo`;
       } else if (earlyStations > 0) {
-        miniBar.classList.add('mini-early');
+        stateCls = 'mini-early';
         miniText.innerText = `${earlyStations} Early`;
       } else {
-        miniBar.classList.add('mini-ok');
+        stateCls = 'mini-ok';
         miniText.innerText = 'All OK';
+      }
+      miniBar.classList.add(stateCls);
+
+      if (capArc) {
+        const circ = 50.265;
+        let frac = totalStationsCount > 0 ? (healthyStationsCount / totalStationsCount) : 1;
+        if (stateCls === 'mini-wait') {
+          // Always keep a clean arc gap while rotating in sky-blue Wait state
+          frac = Math.max(0.28, Math.min(0.80, frac));
+        } else if (stateCls === 'mini-offline') {
+          frac = 0.28;
+        } else {
+          frac = Math.max(0.08, Math.min(1, frac));
+        }
+        capArc.setAttribute('stroke-dasharray', String(circ));
+        capArc.setAttribute('stroke-dashoffset', ((1 - frac) * circ).toFixed(2));
       }
     }
 
@@ -7323,6 +7612,17 @@ WIDGET_HTML = """<!DOCTYPE html>
     if (box) {
       openDrilldown(box.dataset.stationId);
     }
+  });
+
+  document.getElementById('capsuleLeds').addEventListener('dblclick', async (e) => {
+    const led = e.target.closest('.capsule-led[data-station-id]');
+    if (!led) return;
+    e.stopPropagation();
+    const sid = led.dataset.stationId;
+    if (isCompact) {
+      await toggleCompact();
+    }
+    openDrilldown(sid);
   });
 
   document.getElementById('reorderList').addEventListener('click', (e) => {

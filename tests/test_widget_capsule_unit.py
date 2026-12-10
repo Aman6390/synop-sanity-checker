@@ -1,0 +1,173 @@
+"""Unit tests for WidgetAPI capsule geometry, persistence, and existing controls."""
+
+import json
+import os
+import sys
+from unittest.mock import patch
+
+import pytest
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
+import widget
+
+
+def _make_sample_ui(**overrides):
+    base = {
+        "opacity": 88,
+        "theme": "dark",
+        "is_pinned": True,
+        "is_compact": False,
+        "sound_enabled": True,
+        "notify_new_synop": True,
+        "auto_check_updates": True,
+        "auto_install_updates": False,
+        "window_x": 100,
+        "window_y": 120,
+        "capsule_x": 1400,
+        "capsule_y": 900,
+    }
+    base.update(overrides)
+    return base
+
+
+def test_widget_api_toggle_compact_preserves_separate_positions(monkeypatch):
+    stored_ui = _make_sample_ui(is_compact=False)
+
+    def _fake_load():
+        return dict(stored_ui)
+
+    def _fake_save(patch_dict):
+        stored_ui.update(patch_dict)
+        return dict(stored_ui)
+
+    monkeypatch.setattr(widget.backend_instance, "load_ui_settings", _fake_load)
+    monkeypatch.setattr(widget.backend_instance, "save_ui_settings", _fake_save)
+    monkeypatch.setattr(widget, "resolve_target_position", lambda ui, compact, w, h: (1400, 900) if compact else (100, 120))
+
+    pos_seq = iter([(105, 125), (1410, 910)])
+    monkeypatch.setattr(widget, "get_current_window_pos", lambda: next(pos_seq))
+
+    geom_calls = []
+    monkeypatch.setattr(
+        widget,
+        "apply_window_geometry",
+        lambda w, h, is_cap, target_x=None, target_y=None: geom_calls.append((w, h, is_cap, target_x, target_y)) or True,
+    )
+    topmost_calls = []
+    monkeypatch.setattr(
+        widget,
+        "apply_topmost_state",
+        lambda pinned, ensure_visible=False: topmost_calls.append((pinned, ensure_visible)),
+    )
+    above_calls = []
+    monkeypatch.setattr(
+        widget,
+        "ensure_capsule_above_taskbar",
+        lambda force=False: above_calls.append(force) or True,
+    )
+
+    api = widget.WidgetAPI()
+    assert api.is_compact is False
+    assert api.width == 350
+    assert api.full_height == 470
+    assert api.compact_width >= 300
+    assert api.compact_height >= 36
+
+    # Enter compact capsule mode
+    assert api.toggle_compact() is True
+    assert stored_ui["is_compact"] is True
+    assert stored_ui["window_x"] == 105 and stored_ui["window_y"] == 125
+    assert geom_calls[-1] == (api.compact_width, api.compact_height, True, 1400, 900)
+    assert topmost_calls[-1] == (True, True)
+    assert above_calls == [True]
+
+    # Expand back to full grid
+    assert api.toggle_compact() is False
+    assert stored_ui["is_compact"] is False
+    assert stored_ui["capsule_x"] == 1410 and stored_ui["capsule_y"] == 910
+    assert geom_calls[-1] == (api.width, api.full_height, False, 100, 120)
+    assert len(above_calls) == 1  # Not called when expanding to full grid
+
+
+def test_widget_api_pin_keeps_compact_capsule_topmost(monkeypatch):
+    stored_ui = _make_sample_ui(is_pinned=True, is_compact=True)
+    monkeypatch.setattr(widget.backend_instance, "load_ui_settings", lambda: dict(stored_ui))
+    monkeypatch.setattr(widget.backend_instance, "save_ui_settings", lambda p: stored_ui.update(p) or dict(stored_ui))
+
+    topmost_calls = []
+    monkeypatch.setattr(widget, "apply_topmost_state", lambda val: topmost_calls.append(val))
+
+    api = widget.WidgetAPI()
+    # Unpinning while in compact mode must keep OS window topmost
+    assert api.toggle_pin() is False
+    assert stored_ui["is_pinned"] is False
+    assert topmost_calls[-1] is True
+
+    # In full mode, unpinning drops topmost
+    api.is_compact = False
+    assert api.toggle_pin() is True
+    assert topmost_calls[-1] is True
+    assert api.toggle_pin() is False
+    assert topmost_calls[-1] is False
+
+
+def test_widget_api_theme_opacity_and_sound_validation(monkeypatch):
+    stored_ui = _make_sample_ui()
+    monkeypatch.setattr(widget.backend_instance, "load_ui_settings", lambda: dict(stored_ui))
+    monkeypatch.setattr(widget.backend_instance, "save_ui_settings", lambda p: stored_ui.update(p) or dict(stored_ui))
+    chrome_themes = []
+    monkeypatch.setattr(widget, "apply_window_chrome", lambda t: chrome_themes.append(t))
+
+    api = widget.WidgetAPI()
+    assert api.set_theme("LIGHT") == "light"
+    assert api.set_theme("invalid-theme") == "dark"
+    assert api.set_theme("minimal") == "minimal"
+    assert chrome_themes == ["light", "dark", "minimal"]
+
+    api.set_opacity(10, persist=True)
+    assert stored_ui["opacity"] == 30
+    api.set_opacity(150, persist=True)
+    assert stored_ui["opacity"] == 100
+
+    assert api.set_sound_enabled(False) is False
+    assert stored_ui["sound_enabled"] is False
+    assert api.set_notify_new_synop(False) is False
+    assert stored_ui["notify_new_synop"] is False
+
+
+def test_widget_api_get_data_handles_errors_gracefully(monkeypatch):
+    monkeypatch.setattr(widget.backend_instance, "load_ui_settings", lambda: _make_sample_ui())
+    api = widget.WidgetAPI()
+
+    monkeypatch.setattr(widget.backend_instance, "fetch_and_evaluate", lambda: {"success": True, "stations": []})
+    ok = json.loads(api.get_data())
+    assert ok["success"] is True
+
+    def _boom():
+        raise RuntimeError("amss down")
+
+    monkeypatch.setattr(widget.backend_instance, "fetch_and_evaluate", _boom)
+    err = json.loads(api.refresh_now())
+    assert err["success"] is False
+    assert "amss down" in err["error"]
+
+
+def test_resolve_target_position_clamping_and_legacy_migration(monkeypatch):
+    class _Screen:
+        x = 0
+        y = 0
+        width = 1920
+        height = 1080
+        scale = 1.0
+
+    monkeypatch.setattr(widget.webview, "screens", [_Screen()])
+    monkeypatch.setattr(widget, "get_dpi_scale_for_point", lambda x, y, hwnd=None: 1.0)
+
+    # Legacy user upgrading with only window_x/window_y while is_compact=True
+    ui = {"is_compact": True, "window_x": 5000, "window_y": 3000}
+    x, y = widget.resolve_target_position(ui, is_compact=True, target_w=310, target_h=38)
+    assert 0 <= x <= 1920 - 310
+    assert 0 <= y <= 1080 - 38
