@@ -616,6 +616,64 @@ def test_reset_station_box_colors_preserves_dot_streak_and_realerts_on_new_cycle
         context.close()
 
 
+@pytest.mark.parametrize("scenario,expected_cls,expected_text", [
+    ("all_ok", "mini-ok", "All OK"),
+    ("wait", "mini-wait", "2 Wait"),
+    ("early", "mini-early", "1 Early"),
+])
+def test_micro_capsule_idle_states_and_themes_no_clipping(browser, scenario, expected_cls, expected_text):
+    api = widget.WidgetAPI()
+    payload = _make_payload(scenario=scenario, is_compact=True, is_expectation_window=(scenario == "wait"))
+    context, page, errors = _open_widget_page(browser, payload, viewport=(api.micro_width, api.micro_height))
+    try:
+        bar = page.locator("#miniStatusBar")
+        cls = bar.get_attribute("class") or ""
+        assert "is-micro" in cls
+        assert expected_cls in cls
+        assert expected_text in page.locator("#miniStatusText").inner_text()
+
+        for theme in ("dark", "light", "minimal"):
+            page.evaluate("(t) => applyThemeUI(t, true)", theme)
+            micro_metrics = page.evaluate(
+                """() => {
+                  const barRect = document.getElementById('miniStatusBar').getBoundingClientRect();
+                  const ring = document.querySelector('.capsule-comp-ring');
+                  const ringRect = ring.getBoundingClientRect();
+                  const labelRect = document.getElementById('miniStatusText').getBoundingClientRect();
+                  const ratioRect = document.getElementById('capsuleRatio').getBoundingClientRect();
+                  const ringStyle = getComputedStyle(ring);
+                  const arcStyle = getComputedStyle(document.querySelector('.capsule-comp-arc'));
+                  return {
+                    overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+                    overflowY: document.documentElement.scrollHeight > document.documentElement.clientHeight,
+                    ringInsideBar: ringRect.left >= barRect.left && ringRect.top >= barRect.top && ringRect.bottom <= barRect.bottom,
+                    noOverlapRingLabel: ringRect.right <= labelRect.left + 1,
+                    noOverlapLabelRatio: labelRect.right <= ratioRect.left + 1,
+                    ratioInsideBar: ratioRect.right <= barRect.right + 1,
+                    ratioText: document.getElementById('capsuleRatio').innerText.trim(),
+                    ringAnimName: ringStyle.animationName,
+                    arcStroke: arcStyle.stroke,
+                  };
+                }"""
+            )
+            assert not micro_metrics["overflowX"]
+            assert not micro_metrics["overflowY"]
+            assert micro_metrics["ringInsideBar"]
+            assert micro_metrics["noOverlapRingLabel"]
+            assert micro_metrics["noOverlapLabelRatio"]
+            assert micro_metrics["ratioInsideBar"]
+            if scenario == "wait":
+                assert micro_metrics["ratioText"] == "10/12"
+                assert micro_metrics["ringAnimName"] != "none"
+                assert "56, 189, 248" in micro_metrics["arcStroke"]
+            else:
+                assert micro_metrics["ringAnimName"] == "none"
+
+        assert errors == []
+    finally:
+        context.close()
+
+
 def test_dynamic_micro_capsule_hover_alert_expand_and_settings_toggle(browser):
     api = widget.WidgetAPI()
     payload = _make_payload(scenario="all_ok", is_compact=True)
@@ -627,28 +685,6 @@ def test_dynamic_micro_capsule_hover_alert_expand_and_settings_toggle(browser):
         assert not page.locator("#capsuleIst").is_visible()
         assert not page.locator(".btn-capsule-expand").is_visible()
 
-        # Micro capsule fits cleanly without clipping or overlap
-        micro_metrics = page.evaluate(
-            """() => {
-              const barRect = document.getElementById('miniStatusBar').getBoundingClientRect();
-              const ringRect = document.querySelector('.capsule-comp-ring').getBoundingClientRect();
-              const labelRect = document.getElementById('miniStatusText').getBoundingClientRect();
-              const ratioRect = document.getElementById('capsuleRatio').getBoundingClientRect();
-              return {
-                overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
-                overflowY: document.documentElement.scrollHeight > document.documentElement.clientHeight,
-                noOverlapRingLabel: ringRect.right <= labelRect.left + 1,
-                noOverlapLabelRatio: labelRect.right <= ratioRect.left + 1,
-                ratioInsideBar: ratioRect.right <= barRect.right + 1,
-              };
-            }"""
-        )
-        assert not micro_metrics["overflowX"]
-        assert not micro_metrics["overflowY"]
-        assert micro_metrics["noOverlapRingLabel"]
-        assert micro_metrics["noOverlapLabelRatio"]
-        assert micro_metrics["ratioInsideBar"]
-
         # Hover expands to regular capsule with LEDs, IST clock, and enlarge button
         page.set_viewport_size({"width": api.compact_width, "height": api.compact_height})
         bar.dispatch_event("mouseenter")
@@ -658,9 +694,20 @@ def test_dynamic_micro_capsule_hover_alert_expand_and_settings_toggle(browser):
         assert page.locator(".btn-capsule-expand").is_visible()
         assert page.evaluate("window.__mockState.calls.some(c => c[0] === 'set_capsule_expanded' && c[1] === true)")
 
-        # Mouse leave collapses back to micro after debounce
+        # Re-entering before 380ms debounce cancels collapse so capsule stays regular without flicker
         bar.dispatch_event("mouseleave")
-        page.wait_for_timeout(480)
+        page.wait_for_timeout(140)
+        bar.dispatch_event("mouseenter")
+        page.wait_for_timeout(340)
+        assert "is-micro" not in (bar.get_attribute("class") or "")
+
+        # Dragging locks expanded capsule against mouseleave; native drag end shrinks cleanly
+        page.evaluate("document.body.classList.add('is-dragging')")
+        bar.dispatch_event("mouseleave")
+        page.wait_for_timeout(420)
+        assert "is-micro" not in (bar.get_attribute("class") or "")
+        page.evaluate("document.body.classList.remove('is-dragging'); window.__onNativeDragEnd()")
+        page.wait_for_timeout(150)
         assert "is-micro" in (bar.get_attribute("class") or "")
         assert page.evaluate("window.__mockState.calls.some(c => c[0] === 'set_capsule_expanded' && c[1] === false)")
 
@@ -681,9 +728,23 @@ def test_dynamic_micro_capsule_hover_alert_expand_and_settings_toggle(browser):
         assert page.evaluate("window.__mockState.calls.some(c => c[0] === 'set_capsule_auto_shrink' && c[1] === false)")
         page.keyboard.press("Escape")
 
-        # Return to compact with All OK + auto-shrink OFF -> stays regular capsule
-        page.evaluate("(d) => renderData(d)", _make_payload(scenario="all_ok", is_compact=True))
+        # Return to compact via #btnCompact with All OK + auto-shrink OFF -> stays regular capsule
+        page.locator("#btnCompact").click()
+        all_ok_auto_off = _make_payload(scenario="all_ok", is_compact=True)
+        all_ok_auto_off["ui_settings"]["capsule_auto_shrink"] = False
+        page.evaluate("(d) => renderData(d)", all_ok_auto_off)
         assert "is-micro" not in (bar.get_attribute("class") or "")
+
+        # Re-enabling auto-shrink returns idle All OK capsule to micro
+        page.locator(".btn-capsule-expand").click()
+        page.locator("#btnSettings").click()
+        chk.check()
+        assert page.evaluate("window.__mockState.calls.some(c => c[0] === 'set_capsule_auto_shrink' && c[1] === true)")
+        page.keyboard.press("Escape")
+        page.locator("#btnCompact").click()
+        page.set_viewport_size({"width": api.micro_width, "height": api.micro_height})
+        page.evaluate("(d) => renderData(d)", _make_payload(scenario="all_ok", is_compact=True))
+        assert "is-micro" in (bar.get_attribute("class") or "")
         assert errors == []
     finally:
         context.close()

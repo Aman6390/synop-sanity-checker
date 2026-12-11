@@ -249,3 +249,30 @@ def test_dynamic_capsule_hover_edge_anchoring_and_auto_shrink_setting(monkeypatc
     assert api.set_capsule_auto_shrink(False) is False
     assert stored_ui["capsule_auto_shrink"] is False
     assert geom_calls[-1][:2] == (310, 38)
+
+    # With auto-shrink disabled, set_capsule_expanded(False) keeps regular size
+    assert api.set_capsule_expanded(False) is True
+    assert api.current_capsule_size() == (310, 38)
+
+    # Re-enabling auto-shrink returns capsule to micro size and honors anchoring
+    assert api.set_capsule_auto_shrink(True) is True
+    assert stored_ui["capsule_auto_shrink"] is True
+    assert api.current_capsule_size() == (134, 32)
+    assert geom_calls[-1][:2] == (134, 32)
+
+    # When not in compact mode, set_capsule_expanded returns False without resizing
+    api.is_compact = False
+    calls_before = len(geom_calls)
+    assert api.set_capsule_expanded(True) is False
+    assert len(geom_calls) == calls_before
+
+    # Leaving compact mode while hover-expanded converts regular pos back to micro anchor before saving
+    api.is_compact = True
+    api.is_capsule_expanded = True
+    monkeypatch.setattr(widget, "get_current_window_pos", lambda: (1584, 984))
+    assert api.toggle_compact() is False
+    expected_micro_x, expected_micro_y = widget.resolve_capsule_transition_position(
+        (1584, 984), 310, 38, 134, 32
+    )
+    assert (stored_ui["capsule_x"], stored_ui["capsule_y"]) == (expected_micro_x, expected_micro_y)
+    assert api.current_capsule_size() == (134, 32)
