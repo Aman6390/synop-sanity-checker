@@ -28,6 +28,7 @@ def _make_sample_ui(**overrides):
         "window_y": 120,
         "capsule_x": 1400,
         "capsule_y": 900,
+        "capsule_auto_shrink": True,
     }
     base.update(overrides)
     return base
@@ -75,12 +76,15 @@ def test_widget_api_toggle_compact_preserves_separate_positions(monkeypatch):
     assert api.full_height == 432
     assert api.compact_width == 310
     assert api.compact_height == 38
+    assert api.micro_width == 134
+    assert api.micro_height == 32
+    assert api.capsule_auto_shrink is True
 
-    # Enter compact capsule mode
+    # Enter compact capsule mode (starts at micro size when capsule_auto_shrink=True)
     assert api.toggle_compact() is True
     assert stored_ui["is_compact"] is True
     assert stored_ui["window_x"] == 105 and stored_ui["window_y"] == 125
-    assert geom_calls[-1] == (api.compact_width, api.compact_height, True, 1400, 900)
+    assert geom_calls[-1] == (api.micro_width, api.micro_height, True, 1400, 900)
     assert topmost_calls[-1] == (True, True)
     assert above_calls == [True]
 
@@ -200,3 +204,48 @@ def test_acknowledged_box_issues_persistence_and_daily_rollover(tmp_path, monkey
     rolled = wb.load_ui_settings()
     assert rolled["acknowledged_box_issues"]["date_utc"] == today_utc
     assert rolled["acknowledged_box_issues"]["keys"] == []
+
+
+def test_dynamic_capsule_hover_edge_anchoring_and_auto_shrink_setting(monkeypatch):
+    class _Screen:
+        x = 0
+        y = 0
+        width = 1920
+        height = 1080
+        scale = 1.0
+
+    monkeypatch.setattr(widget.webview, "screens", [_Screen()])
+    monkeypatch.setattr(widget, "get_dpi_scale_for_point", lambda x, y, hwnd=None: 1.0)
+
+    # 1. Right-bottom resting capsule expands leftward & upward keeping right/bottom edges pinned
+    nx, ny = widget.resolve_capsule_transition_position((1760, 990), 134, 32, 310, 38)
+    assert nx + 310 == 1760 + 134
+    assert ny + 38 == 990 + 32
+
+    # 2. Left-top capsule expands rightward & downward keeping left/top edges pinned
+    lx, ly = widget.resolve_capsule_transition_position((40, 40), 134, 32, 310, 38)
+    assert (lx, ly) == (40, 40)
+
+    # 3. WidgetAPI set_capsule_expanded & set_capsule_auto_shrink geometry calls
+    stored_ui = _make_sample_ui(is_compact=True, capsule_auto_shrink=True)
+    monkeypatch.setattr(widget.backend_instance, "load_ui_settings", lambda: dict(stored_ui))
+    monkeypatch.setattr(widget.backend_instance, "save_ui_settings", lambda p: stored_ui.update(p) or dict(stored_ui))
+    monkeypatch.setattr(widget, "get_current_window_pos", lambda: (1760, 990))
+    geom_calls = []
+    monkeypatch.setattr(
+        widget,
+        "apply_window_geometry",
+        lambda w, h, is_cap, target_x=None, target_y=None: geom_calls.append((w, h, is_cap, target_x, target_y)) or True,
+    )
+    monkeypatch.setattr(widget, "ensure_capsule_above_taskbar", lambda force=False: True)
+
+    api = widget.WidgetAPI()
+    assert api.set_capsule_expanded(True) is True
+    assert geom_calls[-1] == (310, 38, True, 1760 + 134 - 310, 990 + 32 - 38)
+    assert api.set_capsule_expanded(False) is False
+    assert geom_calls[-1][:2] == (134, 32)
+
+    # Disabling auto-shrink forces regular size and persists setting
+    assert api.set_capsule_auto_shrink(False) is False
+    assert stored_ui["capsule_auto_shrink"] is False
+    assert geom_calls[-1][:2] == (310, 38)

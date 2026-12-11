@@ -183,6 +183,7 @@ def _make_payload(
             "notify_new_synop": False,
             "auto_check_updates": False,
             "auto_install_updates": False,
+            "capsule_auto_shrink": True,
         },
         "startup_enabled": False,
         "sync_info": {"enabled": True, "recorded_count": 12},
@@ -251,6 +252,15 @@ def _open_widget_page(browser, initial_payload, viewport=(350, 470)):
           window.__mockState.payload.ui_settings.acknowledged_box_issues = parsed;
           window.__mockState.calls.push(['set_acknowledged_box_issues', parsed]);
           return JSON.stringify({{ success: true, acknowledged_box_issues: parsed }});
+        }},
+        set_capsule_expanded: async (expanded) => {{
+          window.__mockState.calls.push(['set_capsule_expanded', Boolean(expanded)]);
+          return Boolean(expanded);
+        }},
+        set_capsule_auto_shrink: async (enabled) => {{
+          window.__mockState.payload.ui_settings.capsule_auto_shrink = Boolean(enabled);
+          window.__mockState.calls.push(['set_capsule_auto_shrink', Boolean(enabled)]);
+          return Boolean(enabled);
         }},
         get_share_info: async () => JSON.stringify({{ url: 'https://example.com', message: 'hi' }}),
         check_for_updates: async () => JSON.stringify({{ success: true, update_available: false, current_version: '2.4.0' }}),
@@ -384,7 +394,7 @@ def test_compact_capsule_modes_and_layout_no_clipping(browser, scenario, expecte
     payload = _make_payload(scenario=scenario, is_expectation_window=(scenario == "wait"))
     context, page, errors = _open_widget_page(browser, payload, viewport=(350, 470))
     try:
-        # Toggle into compact mode via button
+        # Toggle into compact mode via button (hover/force expand to audit full regular capsule)
         page.locator("#btnCompact").click()
         assert page.evaluate("document.body.classList.contains('compact-mode')")
         assert not page.locator(".widget-header").is_visible()
@@ -392,9 +402,11 @@ def test_compact_capsule_modes_and_layout_no_clipping(browser, scenario, expecte
         assert not page.locator("#viewMatrix").is_visible()
         assert page.locator("#miniStatusBar").is_visible()
 
-        # Resize viewport to match compact dimensions defined by WidgetAPI
+        # Resize viewport to regular capsule dimensions and simulate hover expansion
         api = widget.WidgetAPI()
         page.set_viewport_size({"width": api.compact_width, "height": api.compact_height})
+        page.locator("#miniStatusBar").hover()
+        assert "is-micro" not in (page.locator("#miniStatusBar").get_attribute("class") or "")
 
         cls = page.locator("#miniStatusBar").get_attribute("class") or ""
         assert expected_cls in cls
@@ -599,6 +611,79 @@ def test_reset_station_box_colors_preserves_dot_streak_and_realerts_on_new_cycle
         assert "box-ok" in (box_late.get_attribute("class") or "")
         assert box_late.locator(".mini-slot.ms-late").count() == 1
         assert box_late.locator(".mini-slot.ms-missing").count() == 1
+        assert errors == []
+    finally:
+        context.close()
+
+
+def test_dynamic_micro_capsule_hover_alert_expand_and_settings_toggle(browser):
+    api = widget.WidgetAPI()
+    payload = _make_payload(scenario="all_ok", is_compact=True)
+    context, page, errors = _open_widget_page(browser, payload, viewport=(api.micro_width, api.micro_height))
+    try:
+        bar = page.locator("#miniStatusBar")
+        assert "is-micro" in (bar.get_attribute("class") or "")
+        assert not page.locator("#capsuleLeds").is_visible()
+        assert not page.locator("#capsuleIst").is_visible()
+        assert not page.locator(".btn-capsule-expand").is_visible()
+
+        # Micro capsule fits cleanly without clipping or overlap
+        micro_metrics = page.evaluate(
+            """() => {
+              const barRect = document.getElementById('miniStatusBar').getBoundingClientRect();
+              const ringRect = document.querySelector('.capsule-comp-ring').getBoundingClientRect();
+              const labelRect = document.getElementById('miniStatusText').getBoundingClientRect();
+              const ratioRect = document.getElementById('capsuleRatio').getBoundingClientRect();
+              return {
+                overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+                overflowY: document.documentElement.scrollHeight > document.documentElement.clientHeight,
+                noOverlapRingLabel: ringRect.right <= labelRect.left + 1,
+                noOverlapLabelRatio: labelRect.right <= ratioRect.left + 1,
+                ratioInsideBar: ratioRect.right <= barRect.right + 1,
+              };
+            }"""
+        )
+        assert not micro_metrics["overflowX"]
+        assert not micro_metrics["overflowY"]
+        assert micro_metrics["noOverlapRingLabel"]
+        assert micro_metrics["noOverlapLabelRatio"]
+        assert micro_metrics["ratioInsideBar"]
+
+        # Hover expands to regular capsule with LEDs, IST clock, and enlarge button
+        page.set_viewport_size({"width": api.compact_width, "height": api.compact_height})
+        bar.dispatch_event("mouseenter")
+        assert "is-micro" not in (bar.get_attribute("class") or "")
+        assert page.locator("#capsuleLeds").is_visible()
+        assert page.locator("#capsuleIst").is_visible()
+        assert page.locator(".btn-capsule-expand").is_visible()
+        assert page.evaluate("window.__mockState.calls.some(c => c[0] === 'set_capsule_expanded' && c[1] === true)")
+
+        # Mouse leave collapses back to micro after debounce
+        bar.dispatch_event("mouseleave")
+        page.wait_for_timeout(480)
+        assert "is-micro" in (bar.get_attribute("class") or "")
+        assert page.evaluate("window.__mockState.calls.some(c => c[0] === 'set_capsule_expanded' && c[1] === false)")
+
+        # Active Late alert forces regular expanded capsule even without hover
+        late_payload = _make_payload(scenario="late", is_compact=True)
+        page.evaluate("(d) => renderData(d)", late_payload)
+        assert "is-micro" not in (bar.get_attribute("class") or "")
+        assert page.locator("#capsuleLeds").is_visible()
+
+        # Clicking enlarge button opens full widget, and disabling auto-shrink in Settings keeps capsule regular
+        page.set_viewport_size({"width": api.width, "height": api.full_height})
+        page.locator(".btn-capsule-expand").click()
+        assert not page.evaluate("document.body.classList.contains('compact-mode')")
+        page.locator("#btnSettings").click()
+        chk = page.locator("#cfgCapsuleAutoShrink")
+        assert chk.is_checked()
+        chk.uncheck()
+        assert page.evaluate("window.__mockState.calls.some(c => c[0] === 'set_capsule_auto_shrink' && c[1] === false)")
+        page.keyboard.press("Escape")
+
+        # Return to compact with All OK + auto-shrink OFF -> stays regular capsule
+        page.evaluate("(d) => renderData(d)", _make_payload(scenario="all_ok", is_compact=True))
+        assert "is-micro" not in (bar.get_attribute("class") or "")
         assert errors == []
     finally:
         context.close()

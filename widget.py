@@ -137,7 +137,7 @@ DEFAULT_POLLING_SETTINGS = {
     "early_exit_on_complete": True,  # drop to idle as soon as all stations report
 }
 
-APP_VERSION = "1.3.4"
+APP_VERSION = "1.3.5"
 GITHUB_REPO = "Aman6390/synop-sanity-checker"
 GITHUB_RELEASE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 SHARE_APP_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -161,6 +161,7 @@ DEFAULT_UI_SETTINGS = {
     "window_y": None,
     "capsule_x": None,
     "capsule_y": None,
+    "capsule_auto_shrink": True,
     "acknowledged_box_issues": {"date_utc": "", "keys": []},
 }
 
@@ -2170,8 +2171,7 @@ def get_current_window_pos() -> Optional[tuple[int, int]]:
     return None
 
 
-def resolve_target_position(ui: Dict[str, Any], is_compact: bool, target_w: int, target_h: int) -> tuple[int, int]:
-    """Resolves and clamps saved (or default) window coordinates in physical screen pixels."""
+def _get_monitor_screens() -> list[tuple[int, int, int, int]]:
     screens = []
     try:
         for s in (webview.screens or []):
@@ -2184,8 +2184,51 @@ def resolve_target_position(ui: Dict[str, Any], is_compact: bool, target_w: int,
                 screens.append((sx, sy, sw, sh))
     except Exception:
         pass
-    if not screens:
-        screens = [(0, 0, 1920, 1080)]
+    return screens or [(0, 0, 1920, 1080)]
+
+
+def _pick_monitor_for_point(cx: float, cy: float, screens: list[tuple[int, int, int, int]]) -> tuple[int, int, int, int]:
+    best = screens[0]
+    best_dist = float("inf")
+    for sx, sy, sw, sh in screens:
+        nx = max(sx, min(cx, sx + sw))
+        ny = max(sy, min(cy, sy + sh))
+        dist = (cx - nx) ** 2 + (cy - ny) ** 2
+        if dist < best_dist:
+            best_dist = dist
+            best = (sx, sy, sw, sh)
+    return best
+
+
+def resolve_capsule_transition_position(
+    cur_pos: tuple[int, int],
+    cur_w: int,
+    cur_h: int,
+    next_w: int,
+    next_h: int,
+) -> tuple[int, int]:
+    """Anchors capsule hover expand/shrink to the nearest horizontal & vertical screen edges."""
+    cur_x, cur_y = int(round(cur_pos[0])), int(round(cur_pos[1]))
+    scale = get_dpi_scale_for_point(cur_x, cur_y, get_widget_hwnd()) if os.name == "nt" else 1.0
+    cur_pw = max(1, int(round(cur_w * scale)))
+    cur_ph = max(1, int(round(cur_h * scale)))
+    next_pw = max(1, int(round(next_w * scale)))
+    next_ph = max(1, int(round(next_h * scale)))
+
+    cx = cur_x + cur_pw / 2.0
+    cy = cur_y + cur_ph / 2.0
+    sx, sy, sw, sh = _pick_monitor_for_point(cx, cy, _get_monitor_screens())
+
+    next_x = (cur_x + cur_pw - next_pw) if cx >= (sx + sw / 2.0) else cur_x
+    next_y = (cur_y + cur_ph - next_ph) if cy >= (sy + sh / 2.0) else cur_y
+    next_x = max(sx, min(next_x, sx + max(0, sw - next_pw)))
+    next_y = max(sy, min(next_y, sy + max(0, sh - next_ph)))
+    return int(next_x), int(next_y)
+
+
+def resolve_target_position(ui: Dict[str, Any], is_compact: bool, target_w: int, target_h: int) -> tuple[int, int]:
+    """Resolves and clamps saved (or default) window coordinates in physical screen pixels."""
+    screens = _get_monitor_screens()
 
     xk, yk = get_mode_pos_keys(is_compact)
     saved_x = ui.get(xk)
@@ -2203,18 +2246,7 @@ def resolve_target_position(ui: Dict[str, Any], is_compact: bool, target_w: int,
         scale = get_dpi_scale_for_point(raw_x, raw_y, get_widget_hwnd()) if os.name == "nt" else 1.0
         phys_w = max(1, int(round(target_w * scale)))
         phys_h = max(1, int(round(target_h * scale)))
-        cx = raw_x + phys_w / 2.0
-        cy = raw_y + phys_h / 2.0
-        best = screens[0]
-        best_dist = float("inf")
-        for sx, sy, sw, sh in screens:
-            nx = max(sx, min(cx, sx + sw))
-            ny = max(sy, min(cy, sy + sh))
-            dist = (cx - nx) ** 2 + (cy - ny) ** 2
-            if dist < best_dist:
-                best_dist = dist
-                best = (sx, sy, sw, sh)
-        sx, sy, sw, sh = best
+        sx, sy, sw, sh = _pick_monitor_for_point(raw_x + phys_w / 2.0, raw_y + phys_h / 2.0, screens)
         pos_x = max(sx, min(raw_x, sx + max(0, sw - phys_w)))
         pos_y = max(sy, min(raw_y, sy + max(0, sh - phys_h)))
         return int(pos_x), int(pos_y)
@@ -2561,10 +2593,19 @@ class WidgetAPI:
         ui = backend_instance.load_ui_settings()
         self.is_pinned: bool = bool(ui.get("is_pinned", True))
         self.is_compact: bool = bool(ui.get("is_compact", False))
+        self.capsule_auto_shrink: bool = bool(ui.get("capsule_auto_shrink", True))
+        self.is_capsule_expanded: bool = False
         self.full_height: int = 432
         self.compact_height: int = 38
         self.width: int = 350
         self.compact_width: int = 310
+        self.micro_width: int = 134
+        self.micro_height: int = 32
+
+    def current_capsule_size(self) -> tuple[int, int]:
+        if not self.capsule_auto_shrink or self.is_capsule_expanded:
+            return self.compact_width, self.compact_height
+        return self.micro_width, self.micro_height
 
     def get_data(self) -> str:
         """Called by Javascript on initialization and periodic refresh."""
@@ -2753,6 +2794,55 @@ class WidgetAPI:
         apply_topmost_state(bool(self.is_compact or pinned))
         return self.is_pinned
 
+    def set_capsule_expanded(self, expanded: bool) -> bool:
+        """Expands/shrinks the compact capsule between Micro and Regular sizes while preserving screen-edge anchoring."""
+        global _suppress_pos_save_until, _mode_transition_seq
+        with _mode_lock:
+            if not self.is_compact:
+                self.is_capsule_expanded = False
+                return False
+            want = True if not self.capsule_auto_shrink else bool(expanded)
+            if want == self.is_capsule_expanded:
+                return self.is_capsule_expanded
+            old_w, old_h = self.current_capsule_size()
+            self.is_capsule_expanded = want
+            new_w, new_h = self.current_capsule_size()
+            _mode_transition_seq += 1
+            _suppress_pos_save_until = time.monotonic() + 0.60
+            cur_pos = get_current_window_pos()
+            if cur_pos is not None:
+                next_x, next_y = resolve_capsule_transition_position(cur_pos, old_w, old_h, new_w, new_h)
+            else:
+                ui = backend_instance.load_ui_settings()
+                next_x, next_y = resolve_target_position(ui, True, new_w, new_h)
+            apply_window_geometry(new_w, new_h, True, target_x=next_x, target_y=next_y)
+            ensure_capsule_above_taskbar(force=False)
+            return self.is_capsule_expanded
+
+    def set_capsule_auto_shrink(self, enabled: bool) -> bool:
+        """Persists idle micro-capsule auto-shrink preference and updates active capsule size."""
+        global _suppress_pos_save_until, _mode_transition_seq
+        val = bool(enabled)
+        with _mode_lock:
+            old_w, old_h = self.current_capsule_size()
+            self.capsule_auto_shrink = val
+            backend_instance.save_ui_settings({"capsule_auto_shrink": val})
+            if self.is_compact:
+                self.is_capsule_expanded = not val
+                new_w, new_h = self.current_capsule_size()
+                if (new_w, new_h) != (old_w, old_h):
+                    _mode_transition_seq += 1
+                    _suppress_pos_save_until = time.monotonic() + 0.60
+                    cur_pos = get_current_window_pos()
+                    if cur_pos is not None:
+                        next_x, next_y = resolve_capsule_transition_position(cur_pos, old_w, old_h, new_w, new_h)
+                    else:
+                        ui = backend_instance.load_ui_settings()
+                        next_x, next_y = resolve_target_position(ui, True, new_w, new_h)
+                    apply_window_geometry(new_w, new_h, True, target_x=next_x, target_y=next_y)
+                    ensure_capsule_above_taskbar(force=False)
+        return self.capsule_auto_shrink
+
     def toggle_compact(self) -> bool:
         """Toggles between full 3x4 station box grid and floating pill/capsule mini-widget, preserving each mode's position."""
         global _suppress_pos_save_until, _mode_transition_seq, _is_compact_mode
@@ -2762,14 +2852,26 @@ class WidgetAPI:
             was_compact = self.is_compact
             cur_pos = get_current_window_pos()
             if cur_pos is not None:
+                save_x, save_y = cur_pos
+                if was_compact and self.capsule_auto_shrink and self.is_capsule_expanded:
+                    save_x, save_y = resolve_capsule_transition_position(
+                        cur_pos,
+                        self.compact_width,
+                        self.compact_height,
+                        self.micro_width,
+                        self.micro_height,
+                    )
                 xk_old, yk_old = get_mode_pos_keys(was_compact)
-                backend_instance.save_ui_settings({xk_old: cur_pos[0], yk_old: cur_pos[1]})
+                backend_instance.save_ui_settings({xk_old: save_x, yk_old: save_y})
 
             self.is_compact = not was_compact
+            self.is_capsule_expanded = False
             _is_compact_mode = self.is_compact
             ui = backend_instance.save_ui_settings({"is_compact": self.is_compact})
-            target_w = self.compact_width if self.is_compact else self.width
-            target_h = self.compact_height if self.is_compact else self.full_height
+            if self.is_compact:
+                target_w, target_h = self.current_capsule_size()
+            else:
+                target_w, target_h = self.width, self.full_height
             target_x, target_y = resolve_target_position(ui, self.is_compact, target_w, target_h)
 
             xk_new, yk_new = get_mode_pos_keys(self.is_compact)
@@ -4638,6 +4740,35 @@ WIDGET_HTML = """<!DOCTYPE html>
     line-height: 1.1;
   }
 
+  .mini-status-bar.is-micro {
+    justify-content: center;
+    padding: 0 10px;
+    gap: 0;
+  }
+
+  .mini-status-bar.is-micro .capsule-divider,
+  .mini-status-bar.is-micro .capsule-leds,
+  .mini-status-bar.is-micro .capsule-right {
+    display: none !important;
+  }
+
+  .mini-status-bar.is-micro .capsule-left {
+    gap: 5px;
+  }
+
+  .mini-status-bar.is-micro.has-update .capsule-ring-wrap::after {
+    content: "";
+    position: absolute;
+    top: -1px;
+    right: -1px;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: #38BDF8;
+    border: 1.5px solid #14161A;
+    box-shadow: 0 0 5px rgba(56, 189, 248, 0.85);
+  }
+
   .capsule-expand-wrap {
     position: relative;
     width: 24px;
@@ -5919,6 +6050,20 @@ WIDGET_HTML = """<!DOCTYPE html>
       </div>
     </div>
 
+    <!-- Floating Capsule Auto-Shrink -->
+    <div class="setting-group">
+      <div class="setting-label-row">
+        <span>Floating Capsule</span>
+      </div>
+      <label class="setting-check-row" style="margin-top: 2px;">
+        <span>Auto-shrink capsule when idle</span>
+        <input type="checkbox" id="cfgCapsuleAutoShrink" checked onchange="toggleCapsuleAutoShrink(this.checked)">
+      </label>
+      <div style="font-size: 0.62rem; color: var(--text-muted); margin-top: 4px;">
+        Shrinks to a micro status pill when idle and expands on hover or active alerts.
+      </div>
+    </div>
+
     <div class="settings-eyebrow">POLLING &amp; SYNC</div>
 
     <!-- Dynamic Polling & Window Controls -->
@@ -6190,6 +6335,48 @@ WIDGET_HTML = """<!DOCTYPE html>
   let shareAppMessage = 'IMD SYNOP Monitor — Real-time WMO AAXX & SLA widget for Windows: ' + shareAppUrl;
   let acknowledgedBoxDateUtc = '';
   let acknowledgedBoxKeys = new Set();
+  let capsuleAutoShrink = true;
+  let isCapsuleHovered = false;
+  let hasCapsuleAlertExpand = false;
+  let isCapsuleExpanded = false;
+  let capsuleCollapseTimer = null;
+
+  function shouldCapsuleBeExpanded() {
+    if (!isCompact) return false;
+    if (!capsuleAutoShrink) return true;
+    return Boolean(
+      hasCapsuleAlertExpand
+      || isCapsuleHovered
+      || document.body.classList.contains('is-dragging')
+    );
+  }
+
+  function applyCapsuleExpandState(forceSync = false) {
+    const wantExpanded = shouldCapsuleBeExpanded();
+    const bar = document.getElementById('miniStatusBar');
+    if (bar) {
+      bar.classList.toggle('is-micro', isCompact && !wantExpanded);
+    }
+    if (!isCompact) {
+      isCapsuleExpanded = false;
+      return;
+    }
+    if (!forceSync && wantExpanded === isCapsuleExpanded) return;
+    isCapsuleExpanded = wantExpanded;
+    if (window.pywebview && window.pywebview.api && window.pywebview.api.set_capsule_expanded) {
+      window.pywebview.api.set_capsule_expanded(Boolean(wantExpanded)).catch(() => {});
+    }
+  }
+
+  async function toggleCapsuleAutoShrink(enabled) {
+    capsuleAutoShrink = Boolean(enabled);
+    if (window.pywebview && window.pywebview.api && window.pywebview.api.set_capsule_auto_shrink) {
+      try {
+        capsuleAutoShrink = Boolean(await window.pywebview.api.set_capsule_auto_shrink(capsuleAutoShrink));
+      } catch (e) {}
+    }
+    applyCapsuleExpandState(true);
+  }
 
   function getCurrentUtcDateStr() {
     if (lastData && typeof lastData.last_fetch_iso === 'string' && lastData.last_fetch_iso.length >= 10) {
@@ -6506,6 +6693,13 @@ WIDGET_HTML = """<!DOCTYPE html>
       _dragPending.cleanup();
       _dragPending = null;
     }
+    setTimeout(() => {
+      const bar = document.getElementById('miniStatusBar');
+      if (bar && !bar.matches(':hover')) {
+        isCapsuleHovered = false;
+      }
+      applyCapsuleExpandState();
+    }, 80);
   }
   window.__onNativeDragEnd = __onNativeDragEnd;
 
@@ -6725,6 +6919,11 @@ WIDGET_HTML = """<!DOCTYPE html>
         cmpBtn.classList.toggle('compact-active', isCompact);
         cmpBtn.title = isCompact ? 'Expand Full Grid' : 'Minimize to Status Mini-Widget';
       }
+    }
+    if (!isSettingsOpen && ui.capsule_auto_shrink !== undefined) {
+      capsuleAutoShrink = Boolean(ui.capsule_auto_shrink);
+      const shrinkEl = document.getElementById('cfgCapsuleAutoShrink');
+      if (shrinkEl) shrinkEl.checked = capsuleAutoShrink;
     }
   }
 
@@ -7106,6 +7305,8 @@ WIDGET_HTML = """<!DOCTYPE html>
         miniText.innerText = 'All OK';
       }
       miniBar.classList.add(stateCls);
+      hasCapsuleAlertExpand = !isOffline && (missingStations > 0 || lateStations > 0 || sanityStations > 0);
+      applyCapsuleExpandState();
 
       if (capArc) {
         const circ = 50.265;
@@ -7545,14 +7746,21 @@ WIDGET_HTML = """<!DOCTYPE html>
   }
 
   async function toggleCompact() {
+    if (capsuleCollapseTimer) {
+      clearTimeout(capsuleCollapseTimer);
+      capsuleCollapseTimer = null;
+    }
+    isCapsuleHovered = false;
     if (window.pywebview && window.pywebview.api) {
       isCompact = await window.pywebview.api.toggle_compact();
+      isCapsuleExpanded = isCompact && !capsuleAutoShrink;
       document.body.classList.toggle('compact-mode', isCompact);
       const btn = document.getElementById('btnCompact');
       if (btn) {
         btn.classList.toggle('compact-active', isCompact);
         btn.title = isCompact ? 'Expand Full Grid' : 'Minimize to Status Mini-Widget';
       }
+      applyCapsuleExpandState();
     }
   }
 
@@ -7867,6 +8075,29 @@ WIDGET_HTML = """<!DOCTYPE html>
     }
   }
 
+  const miniStatusBarEl = document.getElementById('miniStatusBar');
+  if (miniStatusBarEl) {
+    miniStatusBarEl.addEventListener('mouseenter', () => {
+      if (capsuleCollapseTimer) {
+        clearTimeout(capsuleCollapseTimer);
+        capsuleCollapseTimer = null;
+      }
+      isCapsuleHovered = true;
+      applyCapsuleExpandState();
+    });
+    miniStatusBarEl.addEventListener('mouseleave', () => {
+      if (document.body.classList.contains('is-dragging')) return;
+      if (capsuleCollapseTimer) clearTimeout(capsuleCollapseTimer);
+      capsuleCollapseTimer = setTimeout(() => {
+        capsuleCollapseTimer = null;
+        if (!document.body.classList.contains('is-dragging')) {
+          isCapsuleHovered = false;
+          applyCapsuleExpandState();
+        }
+      }, 380);
+    });
+  }
+
   document.getElementById('matrixRows').addEventListener('click', (e) => {
     const box = e.target.closest('.station-box[data-station-id]');
     if (box) {
@@ -7932,8 +8163,10 @@ def main():
     api = WidgetAPI()
     _is_compact_mode = bool(api.is_compact)
 
-    widget_w = api.compact_width if api.is_compact else api.width
-    widget_h = api.compact_height if api.is_compact else api.full_height
+    if api.is_compact:
+        widget_w, widget_h = api.current_capsule_size()
+    else:
+        widget_w, widget_h = api.width, api.full_height
     pos_x, pos_y = resolve_target_position(ui, api.is_compact, widget_w, widget_h)
 
     xk_init, yk_init = get_mode_pos_keys(api.is_compact)
@@ -7988,6 +8221,14 @@ def main():
                 if seq_before != _mode_transition_seq or time.monotonic() < _suppress_pos_save_until:
                     return
                 if x > -30000 and y > -30000:
+                    if is_comp and api.capsule_auto_shrink and api.is_capsule_expanded:
+                        x, y = resolve_capsule_transition_position(
+                            (x, y),
+                            api.compact_width,
+                            api.compact_height,
+                            api.micro_width,
+                            api.micro_height,
+                        )
                     xk, yk = get_mode_pos_keys(is_comp)
                     backend_instance.save_ui_settings({xk: x, yk: y})
         except Exception:
@@ -8007,8 +8248,10 @@ def main():
         if _init_state_once.is_set():
             return
         _init_state_once.set()
-        target_w = api.compact_width if api.is_compact else api.width
-        target_h = api.compact_height if api.is_compact else api.full_height
+        if api.is_compact:
+            target_w, target_h = api.current_capsule_size()
+        else:
+            target_w, target_h = api.width, api.full_height
         for _ in range(40):
             if get_widget_hwnd():
                 break
