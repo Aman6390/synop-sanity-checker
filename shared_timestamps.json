@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "updated_utc": "2026-12-17T10:43:23.179794+00:00",
-  "last_poll_utc": "2026-12-17T10:43:23.179794+00:00",
+  "updated_utc": "2026-12-17T11:54:44.623038+00:00",
+  "last_poll_utc": "2026-12-17T11:54:44.623038+00:00",
   "station_timestamps": {
     "42026_2026-12-17_0300": {
       "station_id": "42026",
@@ -13,6 +13,17 @@
       "delta_minutes": 32.0,
       "verified_live": false,
       "source": "github_actions_snapshot"
+    },
+    "42026_2026-12-17_1200": {
+      "station_id": "42026",
+      "station_name": "Gulmarg",
+      "date_utc": "2026-12-17",
+      "hour": "1200",
+      "header_timestamp": "171200",
+      "first_seen_utc": "2026-12-17T11:54:44.623038+00:00",
+      "delta_minutes": -5.3,
+      "verified_live": true,
+      "source": "github_actions_live"
     },
     "42027_2026-12-16_0600": {
       "station_id": "42027",
