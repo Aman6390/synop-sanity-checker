@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "updated_utc": "2026-12-17T21:29:43.900633+00:00",
-  "last_poll_utc": "2026-12-17T21:29:43.900633+00:00",
+  "updated_utc": "2026-12-18T00:02:11.888009+00:00",
+  "last_poll_utc": "2026-12-18T00:02:11.888009+00:00",
   "station_timestamps": {
     "42026_2026-12-17_0300": {
       "station_id": "42026",
@@ -429,6 +429,17 @@
       "header_timestamp": "170900",
       "first_seen_utc": "2026-12-17T10:43:23.179794+00:00",
       "delta_minutes": 103.4,
+      "verified_live": true,
+      "source": "github_actions_live"
+    },
+    "42046_2026-12-18_0000": {
+      "station_id": "42046",
+      "station_name": "Kukernag",
+      "date_utc": "2026-12-18",
+      "hour": "0000",
+      "header_timestamp": "180000",
+      "first_seen_utc": "2026-12-18T00:02:11.888009+00:00",
+      "delta_minutes": 2.2,
       "verified_live": true,
       "source": "github_actions_live"
     },
