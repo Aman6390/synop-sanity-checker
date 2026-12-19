@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "updated_utc": "2026-12-19T12:53:56.097302+00:00",
-  "last_poll_utc": "2026-12-19T12:53:56.097302+00:00",
+  "updated_utc": "2026-12-19T16:16:48.361289+00:00",
+  "last_poll_utc": "2026-12-19T16:16:48.361289+00:00",
   "station_timestamps": {
     "42026_2026-12-18_1200": {
       "station_id": "42026",
@@ -22,17 +22,6 @@
       "header_timestamp": "191200",
       "first_seen_utc": "2026-12-19T12:53:56.097302+00:00",
       "delta_minutes": 53.9,
-      "verified_live": false,
-      "source": "github_actions_snapshot"
-    },
-    "42027_2026-12-17_1500": {
-      "station_id": "42027",
-      "station_name": "Srinagar",
-      "date_utc": "2026-12-17",
-      "hour": "1500",
-      "header_timestamp": "171500",
-      "first_seen_utc": "2026-12-17T15:45:07.905524+00:00",
-      "delta_minutes": 45.1,
       "verified_live": false,
       "source": "github_actions_snapshot"
     },
@@ -121,6 +110,17 @@
       "header_timestamp": "191200",
       "first_seen_utc": "2026-12-19T12:53:56.097302+00:00",
       "delta_minutes": 53.9,
+      "verified_live": false,
+      "source": "github_actions_snapshot"
+    },
+    "42027_2026-12-19_1500": {
+      "station_id": "42027",
+      "station_name": "Srinagar",
+      "date_utc": "2026-12-19",
+      "hour": "1500",
+      "header_timestamp": "191500",
+      "first_seen_utc": "2026-12-19T16:16:48.361289+00:00",
+      "delta_minutes": 76.8,
       "verified_live": false,
       "source": "github_actions_snapshot"
     },
@@ -619,17 +619,6 @@
       "verified_live": false,
       "source": "github_actions_snapshot"
     },
-    "42056_2026-12-17_1500": {
-      "station_id": "42056",
-      "station_name": "Jammu",
-      "date_utc": "2026-12-17",
-      "hour": "1500",
-      "header_timestamp": "171500",
-      "first_seen_utc": "2026-12-17T15:45:07.905524+00:00",
-      "delta_minutes": 45.1,
-      "verified_live": false,
-      "source": "github_actions_snapshot"
-    },
     "42056_2026-12-17_2100": {
       "station_id": "42056",
       "station_name": "Jammu",
@@ -715,6 +704,17 @@
       "header_timestamp": "191200",
       "first_seen_utc": "2026-12-19T12:53:56.097302+00:00",
       "delta_minutes": 53.9,
+      "verified_live": false,
+      "source": "github_actions_snapshot"
+    },
+    "42056_2026-12-19_1500": {
+      "station_id": "42056",
+      "station_name": "Jammu",
+      "date_utc": "2026-12-19",
+      "hour": "1500",
+      "header_timestamp": "191500",
+      "first_seen_utc": "2026-12-19T16:16:48.361289+00:00",
+      "delta_minutes": 76.8,
       "verified_live": false,
       "source": "github_actions_snapshot"
     }
