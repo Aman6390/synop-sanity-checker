@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "updated_utc": "2026-12-20T22:03:03.201477+00:00",
-  "last_poll_utc": "2026-12-20T22:03:03.201477+00:00",
+  "updated_utc": "2026-12-21T00:02:33.223570+00:00",
+  "last_poll_utc": "2026-12-21T00:02:33.223570+00:00",
   "station_timestamps": {
     "42026_2026-12-19_1200": {
       "station_id": "42026",
@@ -618,6 +618,17 @@
       "delta_minutes": 63.1,
       "verified_live": false,
       "source": "github_actions_snapshot"
+    },
+    "42056_2026-12-21_0000": {
+      "station_id": "42056",
+      "station_name": "Jammu",
+      "date_utc": "2026-12-21",
+      "hour": "0000",
+      "header_timestamp": "210000",
+      "first_seen_utc": "2026-12-21T00:02:33.223570+00:00",
+      "delta_minutes": 2.6,
+      "verified_live": true,
+      "source": "github_actions_live"
     }
   }
 }
