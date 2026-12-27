@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "updated_utc": "2026-12-27T19:18:48.777646+00:00",
-  "last_poll_utc": "2026-12-27T19:18:48.777646+00:00",
+  "updated_utc": "2026-12-27T21:35:24.718701+00:00",
+  "last_poll_utc": "2026-12-27T21:35:24.718701+00:00",
   "station_timestamps": {
     "42026_2026-12-26_0300": {
       "station_id": "42026",
@@ -165,6 +165,17 @@
       "header_timestamp": "271800",
       "first_seen_utc": "2026-12-27T19:18:48.777646+00:00",
       "delta_minutes": 78.8,
+      "verified_live": false,
+      "source": "github_actions_snapshot"
+    },
+    "42027_2026-12-27_2100": {
+      "station_id": "42027",
+      "station_name": "Srinagar",
+      "date_utc": "2026-12-27",
+      "hour": "2100",
+      "header_timestamp": "272100",
+      "first_seen_utc": "2026-12-27T21:35:24.718701+00:00",
+      "delta_minutes": 35.4,
       "verified_live": false,
       "source": "github_actions_snapshot"
     },
@@ -1210,6 +1221,17 @@
       "header_timestamp": "271800",
       "first_seen_utc": "2026-12-27T19:18:48.777646+00:00",
       "delta_minutes": 78.8,
+      "verified_live": false,
+      "source": "github_actions_snapshot"
+    },
+    "42056_2026-12-27_2100": {
+      "station_id": "42056",
+      "station_name": "Jammu",
+      "date_utc": "2026-12-27",
+      "hour": "2100",
+      "header_timestamp": "272100",
+      "first_seen_utc": "2026-12-27T21:35:24.718701+00:00",
+      "delta_minutes": 35.4,
       "verified_live": false,
       "source": "github_actions_snapshot"
     }
