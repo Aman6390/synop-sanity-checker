@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "updated_utc": "2026-12-28T23:08:55.705073+00:00",
-  "last_poll_utc": "2026-12-28T23:59:00.513694+00:00",
+  "updated_utc": "2026-12-29T03:19:08.282210+00:00",
+  "last_poll_utc": "2026-12-29T03:19:08.282210+00:00",
   "station_timestamps": {
     "42026_2026-12-28_1200": {
       "station_id": "42026",
@@ -14,14 +14,14 @@
       "verified_live": false,
       "source": "github_actions_snapshot"
     },
-    "42027_2026-12-27_0000": {
-      "station_id": "42027",
-      "station_name": "Srinagar",
-      "date_utc": "2026-12-27",
-      "hour": "0000",
-      "header_timestamp": "270000",
-      "first_seen_utc": "2026-12-27T00:49:42.833340+00:00",
-      "delta_minutes": 49.7,
+    "42026_2026-12-29_0300": {
+      "station_id": "42026",
+      "station_name": "Gulmarg",
+      "date_utc": "2026-12-29",
+      "hour": "0300",
+      "header_timestamp": "",
+      "first_seen_utc": "2026-12-29T03:19:08.282210+00:00",
+      "delta_minutes": 19.1,
       "verified_live": false,
       "source": "github_actions_snapshot"
     },
@@ -135,14 +135,14 @@
       "verified_live": false,
       "source": "github_actions_snapshot"
     },
-    "42028_2026-12-27_0000": {
-      "station_id": "42028",
-      "station_name": "Pahalgam",
-      "date_utc": "2026-12-27",
-      "hour": "0000",
-      "header_timestamp": "270000",
-      "first_seen_utc": "2026-12-27T00:49:42.833340+00:00",
-      "delta_minutes": 49.7,
+    "42027_2026-12-29_0300": {
+      "station_id": "42027",
+      "station_name": "Srinagar",
+      "date_utc": "2026-12-29",
+      "hour": "0300",
+      "header_timestamp": "290300",
+      "first_seen_utc": "2026-12-29T03:19:08.282210+00:00",
+      "delta_minutes": 19.1,
       "verified_live": false,
       "source": "github_actions_snapshot"
     },
@@ -212,14 +212,14 @@
       "verified_live": false,
       "source": "github_actions_snapshot"
     },
-    "42031_2026-12-27_0000": {
-      "station_id": "42031",
-      "station_name": "Kupwara",
-      "date_utc": "2026-12-27",
-      "hour": "0000",
-      "header_timestamp": "270000",
-      "first_seen_utc": "2026-12-27T00:49:42.833340+00:00",
-      "delta_minutes": 49.7,
+    "42028_2026-12-29_0300": {
+      "station_id": "42028",
+      "station_name": "Pahalgam",
+      "date_utc": "2026-12-29",
+      "hour": "0300",
+      "header_timestamp": "290300",
+      "first_seen_utc": "2026-12-29T03:19:08.282210+00:00",
+      "delta_minutes": 19.1,
       "verified_live": false,
       "source": "github_actions_snapshot"
     },
@@ -289,14 +289,14 @@
       "verified_live": false,
       "source": "github_actions_snapshot"
     },
-    "42034_2026-12-27_0000": {
-      "station_id": "42034",
-      "station_name": "Leh",
-      "date_utc": "2026-12-27",
-      "hour": "0000",
-      "header_timestamp": "270000",
-      "first_seen_utc": "2026-12-27T00:49:42.833340+00:00",
-      "delta_minutes": 49.7,
+    "42031_2026-12-29_0300": {
+      "station_id": "42031",
+      "station_name": "Kupwara",
+      "date_utc": "2026-12-29",
+      "hour": "0300",
+      "header_timestamp": "290300",
+      "first_seen_utc": "2026-12-29T03:19:08.282210+00:00",
+      "delta_minutes": 19.1,
       "verified_live": false,
       "source": "github_actions_snapshot"
     },
@@ -377,14 +377,14 @@
       "verified_live": false,
       "source": "github_actions_snapshot"
     },
-    "42043_2026-12-27_0000": {
-      "station_id": "42043",
-      "station_name": "Batote",
-      "date_utc": "2026-12-27",
-      "hour": "0000",
-      "header_timestamp": "270000",
-      "first_seen_utc": "2026-12-27T00:49:42.833340+00:00",
-      "delta_minutes": 49.7,
+    "42034_2026-12-29_0300": {
+      "station_id": "42034",
+      "station_name": "Leh",
+      "date_utc": "2026-12-29",
+      "hour": "0300",
+      "header_timestamp": "290300",
+      "first_seen_utc": "2026-12-29T03:19:08.282210+00:00",
+      "delta_minutes": 19.1,
       "verified_live": false,
       "source": "github_actions_snapshot"
     },
@@ -465,14 +465,14 @@
       "verified_live": false,
       "source": "github_actions_snapshot"
     },
-    "42044_2026-12-27_0000": {
-      "station_id": "42044",
-      "station_name": "Qazigund",
-      "date_utc": "2026-12-27",
-      "hour": "0000",
-      "header_timestamp": "270000",
-      "first_seen_utc": "2026-12-27T00:49:42.833340+00:00",
-      "delta_minutes": 49.7,
+    "42043_2026-12-29_0300": {
+      "station_id": "42043",
+      "station_name": "Batote",
+      "date_utc": "2026-12-29",
+      "hour": "0300",
+      "header_timestamp": "290300",
+      "first_seen_utc": "2026-12-29T03:19:08.282210+00:00",
+      "delta_minutes": 19.1,
       "verified_live": false,
       "source": "github_actions_snapshot"
     },
@@ -542,14 +542,14 @@
       "verified_live": false,
       "source": "github_actions_snapshot"
     },
-    "42045_2026-12-27_0000": {
-      "station_id": "42045",
-      "station_name": "Banihal",
-      "date_utc": "2026-12-27",
-      "hour": "0000",
-      "header_timestamp": "270000",
-      "first_seen_utc": "2026-12-27T00:49:42.833340+00:00",
-      "delta_minutes": 49.7,
+    "42044_2026-12-29_0300": {
+      "station_id": "42044",
+      "station_name": "Qazigund",
+      "date_utc": "2026-12-29",
+      "hour": "0300",
+      "header_timestamp": "290300",
+      "first_seen_utc": "2026-12-29T03:19:08.282210+00:00",
+      "delta_minutes": 19.1,
       "verified_live": false,
       "source": "github_actions_snapshot"
     },
@@ -619,14 +619,14 @@
       "verified_live": false,
       "source": "github_actions_snapshot"
     },
-    "42046_2026-12-27_0000": {
-      "station_id": "42046",
-      "station_name": "Kukernag",
-      "date_utc": "2026-12-27",
-      "hour": "0000",
-      "header_timestamp": "270000",
-      "first_seen_utc": "2026-12-27T00:49:42.833340+00:00",
-      "delta_minutes": 49.7,
+    "42045_2026-12-29_0300": {
+      "station_id": "42045",
+      "station_name": "Banihal",
+      "date_utc": "2026-12-29",
+      "hour": "0300",
+      "header_timestamp": "290300",
+      "first_seen_utc": "2026-12-29T03:19:08.282210+00:00",
+      "delta_minutes": 19.1,
       "verified_live": false,
       "source": "github_actions_snapshot"
     },
@@ -707,14 +707,14 @@
       "verified_live": false,
       "source": "github_actions_snapshot"
     },
-    "42048_2026-12-27_0000": {
-      "station_id": "42048",
-      "station_name": "Bhaderwah",
-      "date_utc": "2026-12-27",
-      "hour": "0000",
-      "header_timestamp": "270000",
-      "first_seen_utc": "2026-12-27T00:49:42.833340+00:00",
-      "delta_minutes": 49.7,
+    "42046_2026-12-29_0300": {
+      "station_id": "42046",
+      "station_name": "Kukernag",
+      "date_utc": "2026-12-29",
+      "hour": "0300",
+      "header_timestamp": "290300",
+      "first_seen_utc": "2026-12-29T03:19:08.282210+00:00",
+      "delta_minutes": 19.1,
       "verified_live": false,
       "source": "github_actions_snapshot"
     },
@@ -784,14 +784,14 @@
       "verified_live": false,
       "source": "github_actions_snapshot"
     },
-    "42054_2026-12-27_0000": {
-      "station_id": "42054",
-      "station_name": "Katra",
-      "date_utc": "2026-12-27",
-      "hour": "0000",
-      "header_timestamp": "270000",
-      "first_seen_utc": "2026-12-27T00:49:42.833340+00:00",
-      "delta_minutes": 49.7,
+    "42048_2026-12-29_0300": {
+      "station_id": "42048",
+      "station_name": "Bhaderwah",
+      "date_utc": "2026-12-29",
+      "hour": "0300",
+      "header_timestamp": "290300",
+      "first_seen_utc": "2026-12-29T03:19:08.282210+00:00",
+      "delta_minutes": 19.1,
       "verified_live": false,
       "source": "github_actions_snapshot"
     },
@@ -872,14 +872,14 @@
       "verified_live": false,
       "source": "github_actions_snapshot"
     },
-    "42056_2026-12-27_0000": {
-      "station_id": "42056",
-      "station_name": "Jammu",
-      "date_utc": "2026-12-27",
-      "hour": "0000",
-      "header_timestamp": "270000",
-      "first_seen_utc": "2026-12-27T00:49:42.833340+00:00",
-      "delta_minutes": 49.7,
+    "42054_2026-12-29_0300": {
+      "station_id": "42054",
+      "station_name": "Katra",
+      "date_utc": "2026-12-29",
+      "hour": "0300",
+      "header_timestamp": "290300",
+      "first_seen_utc": "2026-12-29T03:19:08.282210+00:00",
+      "delta_minutes": 19.1,
       "verified_live": false,
       "source": "github_actions_snapshot"
     },
@@ -990,6 +990,17 @@
       "header_timestamp": "281800",
       "first_seen_utc": "2026-12-28T19:37:08.677677+00:00",
       "delta_minutes": 97.1,
+      "verified_live": false,
+      "source": "github_actions_snapshot"
+    },
+    "42056_2026-12-29_0300": {
+      "station_id": "42056",
+      "station_name": "Jammu",
+      "date_utc": "2026-12-29",
+      "hour": "0300",
+      "header_timestamp": "290300",
+      "first_seen_utc": "2026-12-29T03:19:08.282210+00:00",
+      "delta_minutes": 19.1,
       "verified_live": false,
       "source": "github_actions_snapshot"
     }
