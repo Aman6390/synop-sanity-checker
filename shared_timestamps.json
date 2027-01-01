@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "updated_utc": "2027-01-01T10:12:28.709467+00:00",
-  "last_poll_utc": "2027-01-01T10:12:28.709467+00:00",
+  "updated_utc": "2027-01-01T12:02:16.814132+00:00",
+  "last_poll_utc": "2027-01-01T12:02:16.814132+00:00",
   "station_timestamps": {
     "42027_2026-12-30_1500": {
       "station_id": "42027",
@@ -256,6 +256,17 @@
       "verified_live": false,
       "source": "github_actions_snapshot"
     },
+    "42034_2027-01-01_1200": {
+      "station_id": "42034",
+      "station_name": "Leh",
+      "date_utc": "2027-01-01",
+      "hour": "1200",
+      "header_timestamp": "011200",
+      "first_seen_utc": "2027-01-01T12:02:16.814132+00:00",
+      "delta_minutes": 2.3,
+      "verified_live": true,
+      "source": "github_actions_live"
+    },
     "42043_2026-12-31_0000": {
       "station_id": "42043",
       "station_name": "Batote",
@@ -398,6 +409,17 @@
       "delta_minutes": 72.5,
       "verified_live": false,
       "source": "github_actions_snapshot"
+    },
+    "42045_2027-01-01_1200": {
+      "station_id": "42045",
+      "station_name": "Banihal",
+      "date_utc": "2027-01-01",
+      "hour": "1200",
+      "header_timestamp": "011200",
+      "first_seen_utc": "2027-01-01T12:02:16.814132+00:00",
+      "delta_minutes": 2.3,
+      "verified_live": true,
+      "source": "github_actions_live"
     },
     "42046_2026-12-31_0000": {
       "station_id": "42046",
@@ -662,6 +684,17 @@
       "delta_minutes": 72.5,
       "verified_live": false,
       "source": "github_actions_snapshot"
+    },
+    "42056_2027-01-01_1200": {
+      "station_id": "42056",
+      "station_name": "Jammu",
+      "date_utc": "2027-01-01",
+      "hour": "1200",
+      "header_timestamp": "011200",
+      "first_seen_utc": "2027-01-01T12:02:16.814132+00:00",
+      "delta_minutes": 2.3,
+      "verified_live": true,
+      "source": "github_actions_live"
     }
   }
 }
